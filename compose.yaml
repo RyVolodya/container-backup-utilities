@@ -1,0 +1,24 @@
+services:
+  cbu:
+    build: .
+    image: container-backup-utilities:0.1.0
+    container_name: container-backup-utilities
+    restart: unless-stopped
+    ports:
+      - "${CBU_BIND_IP:-127.0.0.1}:${CBU_PORT:-8090}:8090"
+    environment:
+      CBU_ADMIN_PASSWORD: "${CBU_ADMIN_PASSWORD:-}"
+      CBU_SECURE_COOKIE: "${CBU_SECURE_COOKIE:-false}"
+      TZ: "${TZ:-Europe/Kyiv}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - cbu_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+volumes:
+  cbu_data:

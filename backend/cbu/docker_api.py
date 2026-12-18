@@ -1,0 +1,146 @@
+"""Read-only subset of the Docker Engine HTTP API over a Unix socket."""
+import http.client
+import json
+import os
+import socket
+from urllib.parse import quote
+
+
+class DockerError(Exception):
+    pass
+
+
+class DockerNotFound(DockerError):
+    pass
+
+
+class UnixConnection(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__('localhost', timeout=10)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.path)
+
+
+class DockerEngine:
+    def __init__(self, path=None):
+        self.path = path or os.getenv('CBU_DOCKER_SOCKET', '/var/run/docker.sock')
+
+    def _get(self, endpoint):
+        conn = UnixConnection(self.path)
+        try:
+            conn.request('GET', endpoint, headers={'Accept': 'application/json'})
+            response = conn.getresponse()
+            if response.status == 404:
+                raise DockerNotFound('Docker resource no longer exists.')
+            if response.status != 200:
+                raise DockerError(f'Docker Engine returned HTTP {response.status}.')
+            return json.loads(response.read())
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            raise DockerError('Cannot communicate with Docker Engine. Check the socket and daemon.') from exc
+        finally:
+            conn.close()
+
+    def version(self):
+        return self._get('/version')
+
+    def get(self, endpoint):
+        # Use the daemon's advertised version; this inventory uses stable GET endpoints.
+        version = self.version().get('ApiVersion', '')
+        if not version or not all(p.isdigit() for p in version.split('.')) or len(version.split('.')) != 2:
+            raise DockerError('Docker Engine returned an invalid API version.')
+        return self._get(f'/v{version}{endpoint}')
+
+    def containers(self):
+        return self.get('/containers/json?all=1')
+
+    def inspect_container(self, resource):
+        return self.get('/containers/' + quote(resource, safe='') + '/json')
+
+    def networks(self):
+        return self.get('/networks')
+
+    def inspect_network(self, resource):
+        return self.get('/networks/' + quote(resource, safe=''))
+
+    def volumes(self):
+        result = self.get('/volumes')
+        return result.get('Volumes') or [], result.get('Warnings') or []
+
+    def inspect_volume(self, resource):
+        return self.get('/volumes/' + quote(resource, safe=''))
+
+    def info(self):
+        return self.get('/info')
+
+    def images(self):
+        return self.get('/images/json')
+
+
+def container_summary(c):
+    labels = c.get('Labels') or {}
+    networks = (c.get('NetworkSettings') or {}).get('Networks') or {}
+    return {
+        'id': c['Id'], 'name': (c.get('Names') or [c['Id'][:12]])[0].lstrip('/'),
+        'image': c.get('Image', ''), 'state': c.get('State', 'unknown'),
+        'status': c.get('Status', ''), 'created': c.get('Created'),
+        'stack': labels.get('com.docker.compose.project'),
+        'ports': c.get('Ports') or [],
+        'networks': [{'name': name, 'ipv4': n.get('IPAddress', ''),
+                      'ipv6': n.get('GlobalIPv6Address', '')} for name, n in networks.items()],
+        'mount_count': len(c.get('Mounts') or []),
+    }
+
+
+def network_summary(n):
+    return {'id': n['Id'], 'name': n.get('Name'), 'driver': n.get('Driver'),
+            'scope': n.get('Scope'), 'ipv6': n.get('EnableIPv6', False),
+            'internal': n.get('Internal', False), 'attachable': n.get('Attachable', False),
+            'ipam': (n.get('IPAM') or {}).get('Config') or [], 'created': n.get('Created'),
+            'stack': (n.get('Labels') or {}).get('com.docker.compose.project')}
+
+
+def volume_summary(v, containers):
+    users = [container_summary(c)['name'] for c in containers
+             if any(m.get('Type') == 'volume' and m.get('Name') == v.get('Name')
+                    for m in c.get('Mounts') or [])]
+    return {'name': v['Name'], 'driver': v.get('Driver'), 'scope': v.get('Scope'),
+            'mountpoint': v.get('Mountpoint'), 'created': v.get('CreatedAt'),
+            'stack': (v.get('Labels') or {}).get('com.docker.compose.project'), 'containers': users}
+
+
+def container_detail(c):
+    config = c.get('Config') or {}; host = c.get('HostConfig') or {}
+    state = c.get('State') or {}; ns = c.get('NetworkSettings') or {}
+    labels = config.get('Labels') or {}
+    return {
+        'id': c['Id'], 'name': c.get('Name', '').lstrip('/'), 'image': config.get('Image'),
+        'image_id': c.get('Image'), 'created': c.get('Created'), 'platform': c.get('Platform'),
+        'state': state.get('Status'), 'running': state.get('Running', False),
+        'started': state.get('StartedAt'), 'finished': state.get('FinishedAt'),
+        'exit_code': state.get('ExitCode'), 'restart_count': c.get('RestartCount'),
+        'health': (state.get('Health') or {}).get('Status'),
+        'stack': labels.get('com.docker.compose.project'), 'service': labels.get('com.docker.compose.service'),
+        'env_names': sorted({x.split('=', 1)[0] for x in config.get('Env') or []}),
+        'label_names': sorted(labels), 'user': config.get('User'), 'hostname': config.get('Hostname'),
+        'working_dir': config.get('WorkingDir'), 'entrypoint_configured': bool(config.get('Entrypoint')),
+        'command_configured': bool(config.get('Cmd')),
+        'restart_policy': host.get('RestartPolicy') or {}, 'network_mode': host.get('NetworkMode'),
+        'privileged': host.get('Privileged', False), 'readonly_rootfs': host.get('ReadonlyRootfs', False),
+        'memory': host.get('Memory', 0), 'nano_cpus': host.get('NanoCpus', 0),
+        'cpu_shares': host.get('CpuShares', 0), 'cpu_quota': host.get('CpuQuota', 0),
+        'cpu_period': host.get('CpuPeriod', 0), 'cpuset_cpus': host.get('CpusetCpus'),
+        'dns': host.get('Dns') or [], 'dns_search': host.get('DnsSearch') or [],
+        'cap_add': host.get('CapAdd') or [], 'cap_drop': host.get('CapDrop') or [],
+        'port_bindings': host.get('PortBindings') or {}, 'active_ports': ns.get('Ports') or {},
+        'mounts': [{k: m.get(k) for k in ('Type','Name','Source','Destination','Driver','Mode','RW','Propagation')}
+                   for m in c.get('Mounts') or []],
+        'networks': [{'name': name, 'id': n.get('NetworkID'), 'ipv4': n.get('IPAddress'),
+                      'ipv6': n.get('GlobalIPv6Address'), 'gateway': n.get('Gateway'),
+                      'ipv6_gateway': n.get('IPv6Gateway'), 'mac': n.get('MacAddress'),
+                      'aliases': n.get('Aliases') or [], 'ipam': n.get('IPAMConfig') or {}}
+                     for name, n in (ns.get('Networks') or {}).items()]
+    }
