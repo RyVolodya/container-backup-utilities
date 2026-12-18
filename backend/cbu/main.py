@@ -8,9 +8,11 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from typing import Literal
 
 from . import __version__
 from .auth import AuthStore, SESSION_SECONDS
+from .backup import BackupManager, BackupError
 from .docker_api import (DockerEngine, DockerError, DockerNotFound, container_summary,
                          container_detail, network_summary, volume_summary)
 
@@ -27,16 +29,27 @@ class PasswordChange(BaseModel):
     new: str = Field(min_length=12, max_length=256)
 
 
-def create_app(engine=None, store=None, static_dir=None):
+class BackupRequest(BaseModel):
+    container_id: str = Field(min_length=1, max_length=128)
+    mode: Literal["consistent", "live"] = "consistent"
+    confirmed: bool = False
+
+
+def create_app(engine=None, store=None, static_dir=None, backups=None):
     engine = engine or DockerEngine()
     store = store or AuthStore(Path(os.getenv('CBU_DATA_DIR', '/data')) / 'cbu.sqlite3')
+    backups = backups or BackupManager(engine, store.filename.parent / 'backups')
     secure_cookie = os.getenv('CBU_SECURE_COOKIE', 'false').lower() == 'true'
     static = Path(static_dir or os.getenv('CBU_STATIC_DIR', '/app/static'))
 
     @asynccontextmanager
     async def lifespan(app):
         store.init()
-        yield
+        backups.initialize()
+        try:
+            yield
+        finally:
+            backups.close()
 
     app = FastAPI(title='Container Backup Utilities', version=__version__, lifespan=lifespan,
                   docs_url=None, redoc_url=None, openapi_url=None)
@@ -55,6 +68,10 @@ def create_app(engine=None, store=None, static_dir=None):
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
         return JSONResponse({"detail": "Invalid request fields or length."}, status_code=422)
+
+    @app.exception_handler(BackupError)
+    async def backup_error(request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=409)
 
     @app.exception_handler(DockerError)
     async def docker_error(request, exc):
@@ -121,7 +138,7 @@ def create_app(engine=None, store=None, static_dir=None):
                 'counts': {'containers': len(containers), 'running': states.get('running', 0), 'stopped': states.get('exited', 0)+states.get('created', 0)+states.get('dead', 0),
                            'images': len(images), 'networks': len(networks), 'volumes': len(volumes)}, 'states': states,
                 'recent': [container_summary(c) for c in sorted(containers, key=lambda x: x.get('Created', 0), reverse=True)[:8]],
-                'warnings': warnings}
+                'warnings': warnings, 'backups': backups.list()}
 
     @app.get('/api/containers', dependencies=[Depends(require_user)])
     def containers():
@@ -149,6 +166,33 @@ def create_app(engine=None, store=None, static_dir=None):
     @app.get('/api/volumes/{resource}', dependencies=[Depends(require_user)])
     def inspect_volume(resource: str):
         return volume_summary(engine.inspect_volume(resource), engine.containers())
+
+    @app.get('/api/backups', dependencies=[Depends(require_user)])
+    def backups_list():
+        return backups.list()
+
+    @app.get('/api/backups/preflight/{resource}', dependencies=[Depends(require_user)])
+    def backup_preflight(resource: str):
+        return backups.preflight(resource)
+
+    @app.post('/api/backups', status_code=202, dependencies=[Depends(require_user), Depends(csrf)])
+    def backup_create(payload: BackupRequest):
+        return backups.start(payload.container_id, payload.mode, payload.confirmed)
+
+    @app.get('/api/backups/{jid}/download', dependencies=[Depends(require_user)])
+    def backup_download(jid: str):
+        path, filename = backups.download(jid)
+        return FileResponse(path, filename=filename, media_type='application/octet-stream',
+                            headers={'Cache-Control':'no-store'})
+
+    @app.post('/api/backups/{jid}/delete', dependencies=[Depends(require_user), Depends(csrf)])
+    def backup_delete(jid: str):
+        backups.delete(jid)
+        return {'status':'ok'}
+
+    @app.post('/api/backups/{jid}/recover', dependencies=[Depends(require_user), Depends(csrf)])
+    def backup_recover(jid: str):
+        return backups.retry_recovery(jid)
 
     if (static / 'assets').is_dir():
         app.mount('/assets', StaticFiles(directory=static / 'assets'), name='assets')

@@ -1,4 +1,6 @@
 import json
+import socket
+import pytest
 import socketserver
 import threading
 from http.server import BaseHTTPRequestHandler
@@ -6,6 +8,11 @@ from cbu.docker_api import DockerEngine
 
 
 def test_unix_socket_api(tmp_path):
+    try:
+        probe=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+        probe.close()
+    except PermissionError:
+        pytest.skip('Execution environment forbids Unix sockets')
     seen=[]
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -22,3 +29,38 @@ def test_unix_socket_api(tmp_path):
             assert seen==['/version','/v1.48/containers/json?all=1']
         finally:
             server.shutdown(); worker.join()
+
+
+def test_backup_requests_and_image_stream(monkeypatch):
+    import io
+    from urllib.parse import urlsplit,parse_qs
+    from cbu import docker_api
+
+    captured=[]
+    class Response:
+        def __init__(self,status,content):
+            self.status=status;self.buffer=io.BytesIO(content);self.length=len(content)
+        def read(self,n=-1):
+            data=self.buffer.read(n);self.length-=len(data);return data
+    class Connection:
+        def __init__(self,path,timeout=10):self.path=path
+        def request(self,method,url,body=None,headers=None):
+            captured.append((method,url,body,headers));self.url=url
+        def getresponse(self):
+            if self.url=='/version':return Response(200,b'{"ApiVersion":"1.48"}')
+            if '/commit?' in self.url:return Response(201,b'{"Id":"sha256:committed"}')
+            if '/images/get?' in self.url:return Response(200,b'image-data')
+            return Response(204,b'')
+        def close(self):pass
+    monkeypatch.setattr(docker_api,'UnixConnection',Connection)
+    engine=docker_api.DockerEngine('/mock.sock')
+    assert engine.commit_container('source','cbu-snapshot:abc',True)=='sha256:committed'
+    out=io.BytesIO()
+    assert engine.save_image('cbu-snapshot:abc',out)==10
+    assert out.getvalue()==b'image-data'
+    engine.stop_container('source');engine.start_container('source')
+    req=[r for r in captured if r[1]!='/version']
+    assert req[0][0]=='POST' and parse_qs(urlsplit(req[0][1]).query)=={'container':['source'],'repo':['cbu-snapshot'],'tag':['abc'],'pause':['true']}
+    assert req[1][0]=='GET' and parse_qs(urlsplit(req[1][1]).query)=={'names':['cbu-snapshot:abc']}
+    assert req[2][1]=='/v1.48/containers/source/stop?t=90'
+    assert req[3][1]=='/v1.48/containers/source/start'

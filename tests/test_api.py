@@ -39,7 +39,7 @@ def test_requires_auth(context):
     c,_,_=context
     for endpoint in ['dashboard','containers','containers/abc','networks','networks/net','volumes','volumes/db','auth/me']:
         assert c.get('/api/'+endpoint).status_code==401
-    assert c.get('/api/health').json()['version']=='0.1.0'
+    assert c.get('/api/health').json()['version']=='0.2.0'
 
 def test_auth_and_logout(context):
     c,_,_=context

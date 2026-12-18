@@ -1,9 +1,9 @@
-"""Read-only subset of the Docker Engine HTTP API over a Unix socket."""
+"""Docker Engine HTTP API over a local Unix socket."""
 import http.client
 import json
 import os
 import socket
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 
 class DockerError(Exception):
@@ -15,8 +15,8 @@ class DockerNotFound(DockerError):
 
 
 class UnixConnection(http.client.HTTPConnection):
-    def __init__(self, path):
-        super().__init__('localhost', timeout=10)
+    def __init__(self, path, timeout=10):
+        super().__init__('localhost', timeout=timeout)
         self.path = path
 
     def connect(self):
@@ -78,6 +78,71 @@ class DockerEngine:
 
     def images(self):
         return self.get('/images/json')
+
+    def _versioned(self, endpoint):
+        version = self.version().get('ApiVersion', '')
+        if not version or len(version.split('.')) != 2 or not all(p.isdigit() for p in version.split('.')):
+            raise DockerError('Docker Engine returned an invalid API version.')
+        return f'/v{version}{endpoint}'
+
+    def request(self, method, endpoint, body=None, timeout=60, output=None):
+        url = self._versioned(endpoint)
+        conn = UnixConnection(self.path, timeout=timeout)
+        try:
+            headers = {'Accept': 'application/json'}
+            if body is not None:
+                body = json.dumps(body).encode()
+                headers['Content-Type'] = 'application/json'
+            conn.request(method, url, body=body, headers=headers)
+            response = conn.getresponse()
+            if response.status == 404:
+                raise DockerNotFound('Docker resource no longer exists.')
+            if response.status not in (200, 201, 204, 304):
+                # Never surface arbitrary daemon bodies: they can contain secrets.
+                raise DockerError(f'Docker Engine {method} {endpoint.split("?")[0]} returned HTTP {response.status}.')
+            if output is not None:
+                total = 0
+                while chunk := response.read(1024 * 1024):
+                    output.write(chunk)
+                    total += len(chunk)
+                if not total or (response.length is not None and response.length > 0):
+                    raise DockerError('Docker Engine returned an empty or incomplete image archive.')
+                return total
+            data = response.read()
+            return json.loads(data) if data else None
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            raise DockerError('Docker Engine operation failed or timed out.') from exc
+        finally:
+            conn.close()
+
+    def stop_container(self, cid):
+        return self.request('POST', '/containers/' + quote(cid, safe='') + '/stop?t=90', timeout=120)
+
+    def start_container(self, cid):
+        return self.request('POST', '/containers/' + quote(cid, safe='') + '/start', timeout=120)
+
+    def commit_container(self, cid, tag, pause):
+        repo, version = tag.rsplit(':', 1)
+        query = urlencode({'container': cid, 'repo': repo, 'tag': version, 'pause': str(pause).lower()})
+        return self.request('POST', '/commit?' + query, body={}, timeout=3600)['Id']
+
+    def save_image(self, tag, output):
+        return self.request('GET', '/images/get?' + urlencode({'names': tag}), timeout=3600, output=output)
+
+    def inspect_image(self, resource):
+        return self.get('/images/' + quote(resource, safe='') + '/json')
+
+    def remove_image(self, tag):
+        return self.request('DELETE', '/images/' + quote(tag, safe='') + '?noprune=1', timeout=120)
+
+    def create_helper(self, name, config):
+        return self.request('POST', '/containers/create?' + urlencode({'name': name}), body=config, timeout=120)['Id']
+
+    def wait_container(self, cid):
+        return self.request('POST', '/containers/' + quote(cid, safe='') + '/wait?condition=not-running', timeout=3600)
+
+    def remove_helper(self, cid):
+        return self.request('DELETE', '/containers/' + quote(cid, safe='') + '?force=1', timeout=120)
 
 
 def container_summary(c):
