@@ -18,6 +18,7 @@ from .backup import BackupManager, BackupError
 from .restore import RestoreManager
 from .restore_archive import RestoreError
 from .storage import ensure_space, GuardedWriter, StorageFull
+from . import projects, project_restore
 from .docker_api import (DockerEngine, DockerError, DockerNotFound, container_summary,
                          container_detail, network_summary, volume_summary)
 
@@ -66,6 +67,21 @@ class RestoreRequest(BaseModel):
     networks: list[RestoreNetwork] = Field(max_length=200)
     mounts: list[RestoreMount] = Field(max_length=1000)
     start: bool = True
+    confirmed: bool = False
+
+
+class ProjectBackupRequest(BaseModel):
+    name: str = Field(min_length=1,max_length=128)
+    confirmed: bool = False
+
+
+class ProjectMemberRequest(RestoreRequest):
+    index: int = Field(ge=0,lt=64)
+
+
+class ProjectRestoreRequest(BaseModel):
+    name: str = Field(min_length=1,max_length=128)
+    members: list[ProjectMemberRequest] = Field(min_length=1,max_length=64)
     confirmed: bool = False
 
 
@@ -251,9 +267,9 @@ def create_app(engine=None, store=None, static_dir=None, backups=None, restores=
     @app.post('/api/restores/imports', status_code=201, dependencies=[Depends(require_user), Depends(csrf)])
     async def restore_upload(request: Request, filename: str = 'backup.cbu'):
         if request.headers.get('content-type','').split(';')[0] != 'application/octet-stream':
-            raise HTTPException(415,'Upload a .cbu archive as application/octet-stream.')
-        if not filename.lower().endswith('.cbu'):
-            raise HTTPException(400,'Choose a .cbu backup file.')
+            raise HTTPException(415,'Upload a .cbu or .cbp archive as application/octet-stream.')
+        if not filename.lower().endswith(('.cbu','.cbp')):
+            raise HTTPException(400,'Choose a .cbu container or .cbp project backup file.')
         if not import_guard.acquire(blocking=False):
             raise RestoreError('Another archive is being imported.')
         tmp=restores.upload_path()
@@ -304,6 +320,35 @@ def create_app(engine=None, store=None, static_dir=None, backups=None, restores=
     def restore_delete(iid:str):
         restores.delete_import(iid)
         return {'status':'ok'}
+
+    @app.get('/api/projects',dependencies=[Depends(require_user)])
+    def projects_list():
+        return projects.inventory(engine)
+
+    @app.get('/api/projects/preflight',dependencies=[Depends(require_user)])
+    def project_backup_plan(name:str):
+        return projects.backup_plan(backups,name)[0]
+
+    @app.post('/api/projects/backups',status_code=202,dependencies=[Depends(require_user),Depends(csrf)])
+    def project_backup_create(payload:ProjectBackupRequest):
+        with operations:
+            if restores.active():raise BackupError('Wait for the restore operation to finish.')
+            return projects.start_backup(backups,payload.name,payload.confirmed)
+
+    @app.get('/api/projects/imports/{iid}/plan',dependencies=[Depends(require_user)])
+    def project_restore_plan(iid:str):
+        with restores.lock:return project_restore.public_plan(project_restore.plan_project(restores,iid))
+
+    @app.post('/api/projects/imports/{iid}/check',dependencies=[Depends(require_user),Depends(csrf)])
+    def project_restore_check(iid:str,payload:ProjectRestoreRequest):
+        with restores.lock:return project_restore.public_plan(project_restore.plan_project(restores,iid,payload.model_dump()))
+
+    @app.post('/api/projects/imports/{iid}/start',status_code=202,dependencies=[Depends(require_user),Depends(csrf)])
+    def project_restore_start(iid:str,payload:ProjectRestoreRequest):
+        with operations:
+            if any(j['status'] in ('queued','running') or j.get('recovery_needed') for j in backups.list()['items']):
+                raise RestoreError('Wait for backup or source recovery to complete.')
+            return project_restore.start_project(restores,iid,payload.model_dump(),payload.confirmed)
 
     if (static / 'assets').is_dir():
         app.mount('/assets', StaticFiles(directory=static / 'assets'), name='assets')

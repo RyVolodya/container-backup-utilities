@@ -69,46 +69,142 @@ def image_tag_matches(value,tag):
     return value in (tag,'docker.io/library/'+tag,'library/'+tag)
 
 
-def validate_image(path,tag,image_id):
-    # Docker's image loader is allowed to load only the one CBU snapshot tag.
+def validate_image(path,tag,image_id,expected_config=None):
+    """Validate a single tagged Docker image in classic or OCI archive layout.
+
+    Classic Image IDs are config digests; containerd Image IDs may be the digest
+    of an OCI manifest (or an index) that resolves to that same config. Accept
+    only hashes of actual linked, validated content, never an arbitrary ID or
+    unrelated blob. The config digest is the portable identity across stores.
+    """
+    digest_re=re.compile(r'^sha256:[0-9a-f]{64}$')
+    if not isinstance(image_id,str) or not digest_re.fullmatch(image_id):
+        raise RestoreError('Invalid Docker image ID.')
+    if expected_config is not None and (not isinstance(expected_config,str) or not digest_re.fullmatch(expected_config)):
+        raise RestoreError('Invalid expected image config digest.')
+    index_types={'application/vnd.oci.image.index.v1+json','application/vnd.docker.distribution.manifest.list.v2+json'}
+    manifest_types={'application/vnd.oci.image.manifest.v1+json','application/vnd.docker.distribution.manifest.v2+json'}
     with tarfile.open(path,'r:') as image:
-        seen=set()
-        manifest=None
+        members={};manifest=None;index=None;hashes={}
+        def read_metadata(member):
+            if not member.isreg() or member.size>META_LIMIT:
+                raise RestoreError('Invalid image metadata.')
+            return json.load(image.extractfile(member))
+
+        def file_hash(name):
+            if name not in members or not members[name].isreg():
+                raise RestoreError('Image archive references missing or invalid data.')
+            if name not in hashes:
+                hashes[name]='sha256:'+hashlib.file_digest(image.extractfile(members[name]),'sha256').hexdigest()
+            return hashes[name]
+
+        def check_annotations(item):
+            annotations=item.get('annotations') or {}
+            if not isinstance(annotations,dict):
+                raise RestoreError('Invalid OCI annotations.')
+            for k,v in annotations.items():
+                if k in ('org.opencontainers.image.ref.name','io.containerd.image.name') and not (image_tag_matches(v,tag) or v==tag.rsplit(':',1)[1]):
+                    raise RestoreError('Image archive contains an unrelated OCI tag.')
+
         for member in image:
             name=safe_name(member.name)
-            if name in seen or not (member.isreg() or member.isdir()):
+            if name in members or not (member.isreg() or member.isdir()):
                 raise RestoreError('Unsafe or duplicate member in Docker image archive.')
-            seen.add(name)
+            members[name]=member
             if name in ('manifest.json','repositories','index.json'):
-                if not member.isreg() or member.size>META_LIMIT:
-                    raise RestoreError('Invalid image metadata.')
-                value=json.load(image.extractfile(member))
+                value=read_metadata(member)
                 if name=='manifest.json':
                     manifest=value
                 elif name=='repositories':
+                    if not isinstance(value,dict):raise RestoreError('Invalid image repositories.')
                     for repo,tags in value.items():
+                        if not isinstance(tags,dict):raise RestoreError('Invalid image repositories.')
                         for version in tags:
                             if not image_tag_matches(repo+':'+version,tag):
                                 raise RestoreError('Image archive contains an unrelated tag.')
-                else:
-                    for item in value.get('manifests',[]):
-                        for k,v in item.get('annotations',{}).items():
-                            if k in ('org.opencontainers.image.ref.name','io.containerd.image.name') and not (image_tag_matches(v,tag) or v==tag.rsplit(':',1)[1]):
-                                raise RestoreError('Image archive contains an unrelated OCI tag.')
-        if not isinstance(manifest,list) or len(manifest)!=1:
+                else:index=value
+        if not isinstance(manifest,list) or len(manifest)!=1 or not isinstance(manifest[0],dict):
             raise RestoreError('Expected one Docker image in the archive.')
         entry=manifest[0]
         tags=entry.get('RepoTags') or []
-        if len(tags)!=1 or not image_tag_matches(tags[0],tag):
+        if not isinstance(tags,list) or len(tags)!=1 or not image_tag_matches(tags[0],tag):
             raise RestoreError('Image archive tag does not match CBU manifest.')
-        for name in [entry.get('Config'),*(entry.get('Layers') or [])]:
-            if not isinstance(name,str) or safe_name(name) not in seen:
+        layers=entry.get('Layers')
+        if not isinstance(layers,list) or not isinstance(entry.get('Config'),str) or any(not isinstance(n,str) for n in layers):
+            raise RestoreError('Invalid Docker image manifest.')
+        configname=safe_name(entry['Config'])
+        layernames=[safe_name(n) for n in layers]
+        for name in [configname,*layernames]:
+            if name not in members or not members[name].isreg():
                 raise RestoreError('Image archive references missing image data.')
-        cfg=next((m for m in image.getmembers() if safe_name(m.name)==safe_name(entry['Config'])),None)
-        if not cfg or not cfg.isreg() or cfg.size>META_LIMIT:
+        cfg=members[configname]
+        if cfg.size>META_LIMIT:
             raise RestoreError('Invalid image config.')
-        if 'sha256:'+hashlib.file_digest(image.extractfile(cfg),'sha256').hexdigest()!=image_id:
-            raise RestoreError('Image config digest does not match expected image ID.')
+        config_digest=file_hash(configname)
+        if expected_config is not None and config_digest!=expected_config:
+            raise RestoreError('Image config digest does not match the verified backup config.')
+        identities={config_digest}
+
+        def blob(desc):
+            if not isinstance(desc,dict) or not isinstance(desc.get('digest'),str) or not digest_re.fullmatch(desc['digest']):
+                raise RestoreError('Invalid OCI descriptor digest.')
+            digest=desc['digest']
+            name='blobs/sha256/'+digest[7:]
+            if name not in members or not members[name].isreg() or type(desc.get('size')) is not int or members[name].size!=desc['size']:
+                raise RestoreError('OCI descriptor references missing data or a wrong size.')
+            if file_hash(name)!=digest:
+                raise RestoreError('OCI blob digest mismatch.')
+            return members[name],digest
+
+        # Check the complete reachable single-image OCI graph. The outer
+        # index.json can repeat a descriptor to record Docker and OCI tag names.
+        # It is a transport wrapper, not itself an Engine image ID.
+        visited={};visiting=set()
+        def visit(desc,depth=0):
+            if depth>12 or len(visited)>128:
+                raise RestoreError('OCI image index is too complex.')
+            check_annotations(desc)
+            member,digest=blob(desc)
+            if digest in visiting:
+                raise RestoreError('Cyclic OCI image index.')
+            if digest in visited:
+                if visited[digest]!=desc.get('mediaType'):
+                    raise RestoreError('Conflicting OCI descriptor types.')
+                return
+            visiting.add(digest)
+            node=read_metadata(member)
+            if not isinstance(node,dict) or node.get('schemaVersion')!=2:
+                raise RestoreError('Invalid OCI image metadata.')
+            media=desc.get('mediaType')
+            if media in index_types:
+                children=node.get('manifests')
+                if not isinstance(children,list) or not children or len(children)>128:
+                    raise RestoreError('Invalid OCI image index.')
+                for child in children:visit(child,depth+1)
+            elif media in manifest_types:
+                _,node_config=blob(node.get('config'))
+                if node_config!=config_digest:
+                    raise RestoreError('OCI manifest refers to a different image config.')
+                descriptors=node.get('layers')
+                if not isinstance(descriptors,list) or len(descriptors)!=len(layernames):
+                    raise RestoreError('OCI and Docker image layer lists differ.')
+                for name,layer in zip(layernames,descriptors):
+                    _,actual_digest=blob(layer)
+                    if file_hash(name)!=actual_digest:
+                        raise RestoreError('OCI and Docker image layer digests differ.')
+            else:
+                raise RestoreError('Unsupported OCI image descriptor type.')
+            visiting.remove(digest)
+            visited[digest]=media
+            identities.add(digest)
+
+        if index is not None:
+            if not isinstance(index,dict) or index.get('schemaVersion')!=2 or not isinstance(index.get('manifests'),list) or not index['manifests'] or len(index['manifests'])>128:
+                raise RestoreError('Invalid OCI image index.')
+            for desc in index['manifests']:visit(desc)
+        if image_id not in identities:
+            raise RestoreError('Image ID does not match the verified config or linked OCI manifest/index digest.')
+        return {'config_digest':config_digest,'identities':identities}
 
 
 def stage_archive(path,root):
@@ -187,7 +283,7 @@ def stage_archive(path,root):
         tag=image.get('tag')
         if not isinstance(tag,str) or not re.fullmatch(r'cbu-snapshot:[0-9a-f]{32}',tag) or image.get('archive')!='images/image.tar' or not re.fullmatch(r'sha256:[0-9a-f]{64}',str(image.get('id'))):
             raise RestoreError('Invalid CBU image identity.')
-        validate_image(root/'images/image.tar',tag,image['id'])
+        validate_image(root/'images/image.tar',tag,image['id'],image.get('config_digest'))
         return manifest
     except RestoreError:
         shutil.rmtree(root,ignore_errors=True)

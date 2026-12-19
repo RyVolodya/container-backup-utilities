@@ -1,0 +1,405 @@
+"""Project inventory, coordinated backup and verified project bundles.
+
+A project bundle is a gzip TAR containing complete single-container CBU members.
+Shared storage is captured once while the project is stopped; each portable
+member includes that immutable capture, and restore recreates a single shared resource.
+"""
+import copy
+import gzip
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import tarfile
+import threading
+import uuid
+from pathlib import Path
+from datetime import datetime, timezone
+from . import __version__
+from .backup import BackupError, ACTIVE, now, write_json, sha256, source_name, external_mount, overlap
+from .docker_api import DockerError
+from .restore_archive import RestoreError, stage_archive, read_json, validate_image, META_LIMIT, HEX
+from .storage import GuardedWriter, ensure_space, StorageFull
+
+LOG=logging.getLogger(__name__)
+PROJECT_LIMIT=64
+PROJECT_NAME=re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$')
+MEMBER_PATH=re.compile(r'^members/([0-9]{3})\.cbu$')
+
+
+def labels(c):
+    return (c.get('Config') or {}).get('Labels') or c.get('Labels') or {}
+
+
+def project_name(c):
+    lab=labels(c)
+    return lab.get('com.docker.compose.project') or lab.get('cbu.project.name')
+
+
+def service_name(c):
+    lab=labels(c)
+    return lab.get('com.docker.compose.service') or lab.get('cbu.project.service') or source_name(c)
+
+
+def dependencies(c):
+    lab=labels(c)
+    value=lab.get('com.docker.compose.depends_on') or lab.get('cbu.project.depends_on') or ''
+    result=[]
+    for item in value.split(','):
+        if not item:continue
+        parts=item.split(':')
+        condition=parts[1] if len(parts)>1 else 'service_started'
+        if condition not in ('service_started','service_healthy','service_completed_successfully'):
+            raise RestoreError('Unsupported dependency condition: '+condition)
+        # Compose encodes service:condition:restart, newer releases may include required.
+        required=not (len(parts)>3 and parts[3]=='false')
+        result.append({'service':parts[0],'condition':condition,'required':required})
+    return result
+
+
+def ordered(sources):
+    by_service={}
+    warnings=[]
+    for i,c in enumerate(sources):
+        by_service.setdefault(service_name(c),[]).append(i)
+    edges={i:set() for i in range(len(sources))}
+    conditions={}
+    for i,c in enumerate(sources):
+        deps=dependencies(c);conditions[i]=[]
+        for dep in deps:
+            targets=by_service.get(dep['service'],[])
+            if not targets:
+                if dep['required']:
+                    raise RestoreError('Required service missing from project: '+dep['service'])
+                warnings.append('Optional service missing: '+dep['service'])
+                continue
+            edges[i].update(targets)
+            conditions[i].extend({**dep,'index':j} for j in targets)
+    result=[]
+    while len(result)<len(sources):
+        ready=[i for i in edges if i not in result and edges[i].issubset(result)]
+        if not ready:raise RestoreError('Project dependency cycle; cannot determine safe startup order.')
+        result.extend(ready)
+    return result,conditions,warnings
+
+
+def inventory(engine):
+    projects={}
+    for c in engine.containers():
+        name=project_name(c)
+        if not name:continue
+        value=projects.setdefault(name,{'name':name,'members':[],'managed':False})
+        value['managed']|=bool(labels(c).get('cbu.project.name'))
+        value['members'].append({'id':c['Id'],'name':(c.get('Names') or [c['Id'][:12]])[0].lstrip('/'),
+                                 'service':service_name(c),'state':c.get('State'),'image':c.get('Image')})
+    return sorted(projects.values(),key=lambda p:p['name'])
+
+
+def mount_key(m):
+    return m['Type']+':'+(m.get('Name') or m.get('Source') or m['Destination'])
+
+
+def check_overlapping_mounts(sources):
+    ordinary={}
+    for c in sources:
+        for m in c.get('Mounts') or []:
+            if external_mount(m):continue
+            key=mount_key(m)
+            for other,existing in ordinary.items():
+                if key!=other and overlap(m.get('Source'),existing.get('Source')):
+                    raise RestoreError('Overlapping distinct data mounts cannot preserve shared paths safely: '+key+' and '+other)
+            ordinary[key]=m
+
+
+def backup_plan(manager,name):
+    if not PROJECT_NAME.fullmatch(name):raise BackupError('Invalid project name.')
+    groups={p['name']:p for p in inventory(manager.engine)}
+    if name not in groups:raise BackupError('Compose project not found.')
+    members=groups[name]['members']
+    if not 1<=len(members)<=PROJECT_LIMIT:raise BackupError('Project must have 1–64 containers.')
+    ids={c['id'] for c in members}
+    raw=[];warnings=[];errors=[]
+    for m in sorted(members,key=lambda c:c['name']):
+        try:
+            source,me,dm,mounts,warn,conflicts=manager.plan(m['id'],ids)
+            if project_name(source)!=name:raise BackupError('Project membership changed; refresh.')
+            raw.append((source,me,dm,mounts,warn))
+            warnings.extend(warn)
+            if conflicts:errors.append(source_name(source)+': external writable storage users: '+', '.join(conflicts))
+        except (BackupError,DockerError) as exc:
+            errors.append(m['name']+': '+str(exc))
+    sources=[item[0] for item in raw]
+    try:
+        order,_,warn=ordered(sources);warnings.extend(warn)
+        check_overlapping_mounts(sources)
+    except RestoreError as exc:
+        errors.append(str(exc));order=list(range(len(sources)))
+    for c in sources:
+        hc=c['HostConfig']
+        if any(str(hc.get(k,'')).startswith('container:') for k in ('NetworkMode','IpcMode','PidMode')) or hc.get('Links') or hc.get('VolumesFrom'):
+            errors.append(source_name(c)+': container namespace sharing, legacy links and VolumesFrom are not yet portable.')
+    if not sources:errors.append('No supported project members.')
+    if not errors and not any(dependencies(c) for c in sources):
+        warnings.append('No explicit dependency metadata found. Stable name order will be used.')
+    warnings.append('All running project containers are stopped together for a consistent backup, then restarted in dependency order. External host writers are not detected.')
+    warnings.append('Only deployed containers and attached resources are captured; original Compose YAML, .env files and undeployed services are not included.')
+    ensure_space(manager.root)
+    return {'name':name,'members':[{'id':c['Id'],'name':source_name(c),'service':service_name(c),'running':bool(c['State'].get('Running'))} for c in sources],
+            'startup_order':[source_name(sources[i]) for i in order],'errors':list(dict.fromkeys(errors)),'warnings':list(dict.fromkeys(warnings)),
+            'free_bytes':shutil.disk_usage(manager.root).free},raw,order
+
+
+def start_backup(manager,name,confirmed):
+    if not confirmed:raise BackupError('Confirm coordinated project shutdown before backup.')
+    with manager.lock:
+        if (manager.worker and manager.worker.is_alive()) or any(j['status'] in ACTIVE or j.get('restart_needed') or j.get('restart_ids') or j.get('helper') or j.get('snapshot') for j in manager._all()):
+            raise BackupError('A backup or recovery is already in progress.')
+        plan,_,_=backup_plan(manager,name)
+        if plan['errors']:raise BackupError('; '.join(plan['errors']))
+        jid=uuid.uuid4().hex
+        safe=re.sub(r'[^a-zA-Z0-9_.-]','_',name)[:64]
+        job={'id':jid,'kind':'project','container_id':None,'container_name':name,'member_count':len(plan['members']),
+             'mode':'consistent','status':'queued','progress':0,'stage':'Queued','created_at':now(),
+             'filename':f'{safe}-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{jid[:8]}.cbp',
+             'warnings':plan['warnings'],'restart_ids':[],'restart_needed':False,'helper':None,'snapshot':None,'error':None}
+        manager._write(job)
+        manager.worker=threading.Thread(target=run_backup,args=(manager,job,[m['id'] for m in plan['members']]),daemon=True,name='cbu-project-backup')
+        manager.worker.start()
+        return manager.public(job)
+
+
+def pack(path,root,manifest,files,storage):
+    with os.fdopen(os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600),'wb') as raw:
+        with gzip.GzipFile(fileobj=GuardedWriter(raw,storage),mode='wb',compresslevel=3,mtime=0) as compressed:
+            with tarfile.open(fileobj=compressed,mode='w|',format=tarfile.PAX_FORMAT) as archive:
+                archive.add(manifest,arcname='manifest.json',recursive=False)
+                for f in files:archive.add(f,arcname=f.relative_to(root).as_posix(),recursive=False)
+        raw.flush();os.fsync(raw.fileno())
+
+
+def mount_changes(before,after):
+    """Compare the complete mount descriptors, independent of API list order.
+
+    Docker can enumerate a container's mount-point map in a different order on
+    each inspect. Do not ignore any descriptor fields, added/removed mounts, or
+    duplicate entries: only the ordering of mount entries is insignificant.
+    """
+    def grouped(mounts):
+        result={}
+        for mount in mounts:
+            result.setdefault(mount['Destination'],[]).append(
+                json.dumps(mount,sort_keys=True,separators=(',',':')))
+        return {destination:sorted(entries) for destination,entries in result.items()}
+    original=grouped(before);current=grouped(after)
+    differences=[]
+    for destination in sorted(set(original)|set(current)):
+        old=original.get(destination);new=current.get(destination)
+        if old==new:continue
+        if old is None:reason='added'
+        elif new is None:reason='removed'
+        elif len(old)==len(new)==1:
+            old_fields=json.loads(old[0]);new_fields=json.loads(new[0])
+            fields=[k for k in sorted(set(old_fields)|set(new_fields))
+                    if k not in old_fields or k not in new_fields or old_fields[k]!=new_fields[k]]
+            reason='changed fields: '+', '.join(fields)
+        else:reason='mount entries changed'
+        differences.append(destination+' ('+reason+')')
+    return differences
+
+
+def stopped_marker(source):
+    state=source.get('State') or {}
+    return (state.get('StartedAt'),state.get('FinishedAt'),source.get('RestartCount'))
+
+
+def verify_project_membership(manager,name,expected):
+    actual={c['Id'] for c in manager.engine.containers() if project_name(c)==name}
+    if actual!=set(expected):
+        raise BackupError('Project membership changed during backup. Stop external deployment automation and retry.')
+
+
+def verify_stopped_member(manager,source,mounts,expected,marker):
+    name=source_name(source)
+    try:
+        current,_,_,current_mounts,_,conflicts=manager.plan(source['Id'],expected)
+    except (BackupError,DockerError) as exc:
+        raise BackupError('Project member '+name+': '+str(exc)) from exc
+    state=current.get('State') or {}
+    if state.get('Running') or state.get('Restarting') or stopped_marker(current)!=marker:
+        raise BackupError('Project member restarted or changed runtime state during backup: '+name+'. Stop external restart automation and retry.')
+    if current.get('Id')!=source['Id'] or project_name(current)!=project_name(source) or current.get('Image')!=source.get('Image') or source_name(current)!=name:
+        raise BackupError('Project member identity changed during backup: '+name)
+    changes=mount_changes(mounts,current_mounts)
+    if changes:
+        raise BackupError('Project mount configuration changed for '+name+': '+ '; '.join(changes))
+    if conflicts:
+        raise BackupError('External writable storage users detected for '+name+': '+', '.join(sorted(set(conflicts)))+'. Stop these containers before retrying.')
+
+
+
+def run_backup(manager,job,expected):
+    jid=job['id'];work=manager.work/jid;part=manager.archives/(jid+'.part')
+    try:
+        manager._update(job,2,'Checking project')
+        plan,raw,order=backup_plan(manager,job['container_name'])
+        if plan['errors']:raise BackupError('; '.join(plan['errors']))
+        if set(expected)!={r[0]['Id'] for r in raw}:raise BackupError('Project membership changed before backup.')
+        work.mkdir(mode=0o700);(work/'members').mkdir(mode=0o700)
+        sources=[item[0] for item in raw]
+        job['restart_ids']=[sources[i]['Id'] for i in order if sources[i]['State'].get('Running')]
+        # Persist all originally running IDs before any stop. Recovery ignores IDs already running.
+        manager._write(job)
+        stopped_markers={}
+        for index in reversed(order):
+            source=sources[index]
+            if source['State'].get('Running'):
+                manager._update(job,5,'Stopping '+source_name(source))
+                manager.engine.stop_container(source['Id'])
+                stopped=manager.engine.inspect_container(source['Id'])
+                state=stopped['State']
+                if state.get('Running') or state.get('ExitCode')==137:
+                    raise BackupError('Project member did not stop cleanly: '+source_name(source))
+                stopped_markers[source['Id']]=stopped_marker(stopped)
+            else:
+                stopped_markers[source['Id']]=stopped_marker(source)
+        verify_project_membership(manager,job['container_name'],expected)
+        cache={};members=[]
+        for index in order:
+            source,me,dm,mounts,warn=raw[index]
+            verify_stopped_member(manager,source,mounts,set(expected),stopped_markers[source['Id']])
+            manager._update(job,10+int(75*len(members)/len(raw)),'Capturing '+source_name(source))
+            stage=work/'capture'/str(index).zfill(3);stage.mkdir(mode=0o700,parents=True)
+            write_json(stage/'container.json',source)
+            write_json(stage/'image-original.json',manager.engine.inspect_image(source['Image']))
+            networks={n:manager.engine.inspect_network(e.get('NetworkID') or n) for n,e in (source.get('NetworkSettings',{}).get('Networks') or {}).items()}
+            write_json(stage/'networks.json',networks)
+            volumes={m['Name']:manager.engine.inspect_volume(m['Name']) for m in mounts if m['Type']=='volume'}
+            write_json(stage/'volumes.json',volumes)
+            member_id=uuid.uuid4().hex;tag='cbu-snapshot:'+member_id
+            job['snapshot']=tag;manager._write(job)
+            image_id=manager.engine.commit_container(source['Id'],tag,pause=False)
+            write_json(stage/'image-snapshot.json',manager.engine.inspect_image(image_id))
+            entries=[]
+            for i,m in enumerate(mounts):
+                if external_mount(m):
+                    entries.append({'mount':m,'kind':'external','archive':None});continue
+                key=mount_key(m)
+                if key not in cache:
+                    entry=manager.copy_mount(job,stage,i,m,me,dm)
+                    cache[key]=(entry['kind'],stage/entry['archive'] if entry['archive'] else None)
+                else:
+                    kind,original=cache[key]
+                    if original:
+                        dest=stage/'mounts'/str(i).zfill(3);dest.mkdir(mode=0o700,parents=True)
+                        os.link(original,dest/'data.tar')
+                        write_json(dest/'kind.json',{'kind':kind})
+                        entry={'mount':m,'kind':kind,'archive':(dest/'data.tar').relative_to(stage).as_posix()}
+                    else:entry={'mount':m,'kind':'external','archive':None}
+                entries.append(entry)
+            (stage/'images').mkdir(mode=0o700)
+            with os.fdopen(os.open(stage/'images/image.tar',os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600),'wb') as out:
+                manager.engine.save_image(tag,GuardedWriter(out,manager.root))
+            identity=validate_image(stage/'images/image.tar',tag,image_id)
+            manager._cleanup_snapshot(job)
+            files=sorted(p for p in stage.rglob('*') if p.is_file())
+            checks={p.relative_to(stage).as_posix():{'size':p.stat().st_size,'sha256':sha256(p)} for p in files}
+            manifest={'format':'CBU','format_version':2,'cbu_version':__version__,'created_at':job['created_at'],'backup_id':member_id,
+                      'mode':'consistent','container_id':source['Id'],'container_name':source_name(source),
+                      'image':{'tag':tag,'id':image_id,'config_digest':identity['config_digest'],'archive':'images/image.tar'},'mounts':entries,'warnings':warn,
+                      'files':checks,'source_docker':manager.engine.version()}
+            write_json(stage/'manifest.json',manifest)
+            member_path=work/'members'/(str(index).zfill(3)+'.cbu')
+            pack(member_path,stage,stage/'manifest.json',files,manager.root)
+            # Retain only mount cache data until all members are captured.
+            shutil.rmtree(stage/'images')
+            members.append({'index':index,'path':member_path.relative_to(work).as_posix(),'name':source_name(source),
+                            'size':member_path.stat().st_size,'sha256':sha256(member_path)})
+        # Recheck every member after all data is captured, before publishing a
+        # consistent archive or intentionally restarting any source.
+        verify_project_membership(manager,job['container_name'],expected)
+        for source,_,_,mounts,_ in raw:
+            verify_stopped_member(manager,source,mounts,set(expected),stopped_markers[source['Id']])
+        manager._update(job,86,'Restarting original project')
+        manager._restart(job)
+        shutil.rmtree(work/'capture')
+        meta={'format':'CBU-PROJECT','format_version':1,'cbu_version':__version__,'project_name':job['container_name'],
+              'created_at':job['created_at'],'mode':'consistent','members':sorted(members,key=lambda m:m['index']),'warnings':job['warnings']}
+        write_json(work/'manifest.json',meta)
+        manager._update(job,93,'Finalizing project archive')
+        pack(part,work,work/'manifest.json',[work/m['path'] for m in meta['members']],manager.root)
+        digest=sha256(part);size=part.stat().st_size
+        os.replace(part,manager.archives/(jid+'.cbu'))
+        job.update(status='completed',progress=100,stage='Completed',finished_at=now(),size=size,sha256=digest);manager._write(job)
+        shutil.rmtree(work,ignore_errors=True)
+    except Exception as exc:
+        LOG.exception('Project backup failed: %s',jid)
+        job.update(status='failed',stage='Failed',finished_at=now(),error=str(exc) if isinstance(exc,(BackupError,RestoreError,DockerError,StorageFull)) else 'Project backup failed. Check CBU logs.')
+        if manager._recover(job):manager._discard_files(jid)
+        manager._write(job)
+
+
+def member_root(root,index):
+    return root/'members'/str(index).zfill(3)
+
+
+def stage_project(path,root):
+    root.mkdir(mode=0o700,parents=True)
+    try:
+        manifest=None;seen=set();mapping={}
+        with tarfile.open(path,'r|gz') as archive:
+            for m in archive:
+                if not m.isreg() or m.name in seen:raise RestoreError('Unsafe project archive member.')
+                seen.add(m.name)
+                if manifest is None:
+                    if m.name!='manifest.json' or m.size>META_LIMIT:raise RestoreError('Missing project manifest.')
+                    manifest=json.load(archive.extractfile(m))
+                    if not isinstance(manifest,dict) or manifest.get('format')!='CBU-PROJECT' or manifest.get('format_version')!=1:
+                        raise RestoreError('Unsupported project archive format.')
+                    if not isinstance(manifest.get('project_name'),str) or not PROJECT_NAME.fullmatch(manifest['project_name']):
+                        raise RestoreError('Invalid project name.')
+                    members=manifest.get('members')
+                    if not isinstance(members,list) or not 1<=len(members)<=PROJECT_LIMIT:raise RestoreError('Invalid project member count.')
+                    for i,entry in enumerate(members):
+                        expected=f'members/{i:03}.cbu'
+                        if entry.get('index')!=i or entry.get('path')!=expected or type(entry.get('size')) is not int or entry['size']<=0 or not isinstance(entry.get('sha256'),str) or not HEX.fullmatch(entry['sha256']):
+                            raise RestoreError('Invalid project member manifest.')
+                        mapping[expected]=entry
+                    continue
+                entry=mapping.get(m.name)
+                if not entry or m.size!=entry['size']:raise RestoreError('Unexpected project archive member.')
+                ensure_space(root,m.size)
+                temp=root/'member.part';digest=hashlib.sha256()
+                with os.fdopen(os.open(temp,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600),'wb') as out:
+                    writer=GuardedWriter(out,root);f=archive.extractfile(m)
+                    while chunk:=f.read(1024*1024):digest.update(chunk);writer.write(chunk)
+                if temp.stat().st_size!=m.size or digest.hexdigest()!=entry['sha256']:raise RestoreError('Project member checksum mismatch.')
+                stage_archive(temp,member_root(root,entry['index']));temp.unlink()
+        if manifest is None or seen-{'manifest.json'}!=set(mapping):raise RestoreError('Incomplete project archive.')
+        sources=[];ids=set();names=set();tags=set();shared={};network_defs={}
+        for m in manifest['members']:
+            target=member_root(root,m['index']);src=read_json(target/'container.json');mf=read_json(target/'manifest.json')
+            name=source_name(src)
+            if project_name(src)!=manifest['project_name'] or name!=m['name'] or name!=mf['container_name'] or src['Id'] in ids or name in names or mf['image']['tag'] in tags:
+                raise RestoreError('Project member identity or membership mismatch.')
+            ids.add(src['Id']);names.add(name);tags.add(mf['image']['tag']);sources.append(src)
+            for entry in mf['mounts']:
+                if entry['mount']['Type']=='tmpfs':continue
+                key=mount_key(entry['mount'])
+                signature=(entry['kind'],mf['files'][entry['archive']]['sha256'] if entry['archive'] else None)
+                if key in shared and shared[key]!=signature:raise RestoreError('Shared mount data differs across project members.')
+                shared[key]=signature
+            for n,definition in read_json(target/'networks.json').items():
+                # Container endpoint membership may differ, but configuration must be identical.
+                sig={k:v for k,v in definition.items() if k in ('Driver','IPAM','Options','EnableIPv4','EnableIPv6','Internal','Attachable','Id')}
+                if n in network_defs and sig!=network_defs[n]:raise RestoreError('Shared network definitions differ.')
+                network_defs[n]=sig
+        check_overlapping_mounts(sources);ordered(sources)
+        write_json(root/'manifest.json',manifest)
+        return manifest
+    except Exception as exc:
+        shutil.rmtree(root,ignore_errors=True)
+        if isinstance(exc,RestoreError):raise
+        if isinstance(exc,StorageFull):raise RestoreError(str(exc)) from exc
+        raise RestoreError('Invalid or corrupt project archive.') from exc

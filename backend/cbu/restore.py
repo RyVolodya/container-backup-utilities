@@ -8,12 +8,14 @@ import posixpath
 import re
 import shutil
 import threading
+import tempfile
+import tarfile
 import uuid
 from pathlib import Path
 from .backup import now,write_json,sha256,JOB_ID
 from .docker_api import DockerError,DockerNotFound
-from .restore_archive import RestoreError,read_json,stage_archive
-from .storage import ensure_space,StorageFull
+from .restore_archive import RestoreError,read_json,stage_archive,validate_image
+from .storage import ensure_space,StorageFull,GuardedWriter
 
 LOG=logging.getLogger(__name__)
 NAME=re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$')
@@ -113,7 +115,7 @@ def alternate_ip(version,network):
 
 def clean_labels(labels):
     # Standalone restore must not pretend to be a member of an existing Compose/Swarm stack.
-    return {k:v for k,v in (labels or {}).items() if not k.startswith(('com.docker.compose.','com.docker.swarm.','cbu.internal.'))}
+    return {k:v for k,v in (labels or {}).items() if not k.startswith(('com.docker.compose.','com.docker.swarm.','cbu.internal.','cbu.project.'))}
 
 
 class RestoreManager:
@@ -135,6 +137,9 @@ class RestoreManager:
             p.chmod(0o700)
         for p in self.uploads.glob('*.part'):
             p.unlink(missing_ok=True)
+        for p in self.uploads.glob('image-check-*'):
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p,ignore_errors=True)
         for p in self.imports.iterdir():
             if p.is_dir() and not (p/'import.json').is_file():
                 shutil.rmtree(p,ignore_errors=True)
@@ -167,8 +172,13 @@ class RestoreManager:
         iid=uuid.uuid4().hex
         target=self.imports/iid
         ensure_space(self.root)
-        manifest=stage_archive(path,target)
-        record={'id':iid,'filename':Path(filename).name[:200],'container_name':manifest.get('container_name'),
+        project=filename.lower().endswith('.cbp')
+        if project:
+            from .projects import stage_project
+            manifest=stage_project(path,target)
+        else:
+            manifest=stage_archive(path,target)
+        record={'id':iid,'filename':Path(filename).name[:200],'container_name':manifest.get('project_name') if project else manifest.get('container_name'),'kind':'project' if project else 'container','member_count':len(manifest.get('members',[])) if project else 1,
                 'created_at':now(),'backup_created_at':manifest.get('created_at'),'version':manifest.get('cbu_version'),
                 'archive_sha256':sha256(path),'size':path.stat().st_size,'mode':manifest.get('mode')}
         write_json(target/'import.json',record)
@@ -190,7 +200,7 @@ class RestoreManager:
 
     @staticmethod
     def public(j):
-        return {k:j.get(k) for k in ('id','import_id','name','status','stage','progress','created_at','finished_at','error','warnings','resources','container_id','runtime_state','health','actual_ports','runtime_networks')}
+        return {k:j.get(k) for k in ('id','kind','members','import_id','name','status','stage','progress','created_at','finished_at','error','warnings','resources','container_id','runtime_state','health','actual_ports','runtime_networks')}
 
     def self_mount(self):
         me=self.engine.inspect_container(self.self_reference)
@@ -260,8 +270,10 @@ class RestoreManager:
                 try:self.engine.remove_helper(cid)
                 except DockerError:LOG.warning('External bind probe cleanup failed: %s',name)
 
-    def plan(self,iid,options=None,probe=True):
-        root=self.import_path(iid)
+    def plan(self,iid,options=None,probe=True,root=None,group=None):
+        root=root or self.import_path(iid)
+        if read_json(root/'manifest.json').get('format')!='CBU':
+            raise RestoreError('Use Projects to restore a project archive.')
         mf=read_json(root/'manifest.json');src=read_json(root/'container.json')
         image=read_json(root/'image-snapshot.json')
         host=src['HostConfig']
@@ -277,7 +289,7 @@ class RestoreManager:
             warnings.append('Original privileged/device settings will be preserved. Device paths and permissions must exist on this host.')
         if host.get('NetworkMode')=='host':
             warnings.append('Host networking is preserved; application-level listening ports cannot be preflighted.')
-        if (src['Config'].get('Labels') or {}).get('com.docker.compose.project'):
+        if group is None and any((src['Config'].get('Labels') or {}).get(k) for k in ('com.docker.compose.project','cbu.project.name')):
             warnings.append('Restored as a standalone container; Compose orchestration labels are omitted. Other services are not restored.')
         if host.get('PublishAllPorts'):
             warnings.append('PublishAllPorts is retained. Docker can assign additional dynamic host ports.')
@@ -288,11 +300,15 @@ class RestoreManager:
                 if not isinstance(options.get(key),list):
                     raise RestoreError('Restore options are incomplete.')
         names={n.lstrip('/') for c in self.engine.containers() for n in c.get('Names',[])}
+        if group is not None:names|=group['names']
         original=valid_name(mf.get('container_name'))
         name=suggest(original,names) if options is None else valid_name(options.get('name'))
         if name in names:errors.append('Container name is already in use: '+name)
+        if group is not None:group['names'].add(name)
         if name!=original:warnings.append('Container name changed: '+original+' → '+name)
         mounts=[];used_volumes=set(v['Name'] for v in self.engine.volumes()[0])
+        if group is not None:
+            used_volumes|={v['target'] for v in group['mounts'].values() if v['type']=='volume'}
         groups={}
         for e in mf['mounts']:
             m=e['mount']
@@ -303,9 +319,9 @@ class RestoreManager:
             groups[key]['destinations'].append(m['Destination'])
         if options is not None and len(options['mounts'])!=len(groups):
             raise RestoreError('Mount mappings no longer match the backup.')
-        for index,(key,group) in enumerate(groups.items()):
-            entry=group['entry'];m=entry['mount'];kind=entry['kind']
-            row={'key':key,'type':m['Type'],'kind':kind,'original':m.get('Name') or m.get('Source'),'destinations':group['destinations'],'target':'','editable':True}
+        for index,(key,mount_group) in enumerate(groups.items()):
+            entry=mount_group['entry'];m=entry['mount'];kind=entry['kind']
+            row={'key':key,'type':m['Type'],'kind':kind,'original':m.get('Name') or m.get('Source'),'destinations':mount_group['destinations'],'target':'','editable':True}
             if kind=='external':
                 row['target']=m['Source']
             elif m['Type']=='volume':
@@ -313,10 +329,14 @@ class RestoreManager:
             else:
                 row['target']='CBU-managed bind storage (new path)'
                 row['editable']=False
+            prior=group['mounts'].get(key) if group is not None else None
+            if prior:row['target']=prior['target']
             if options is not None:
                 edited=options['mounts'][index]
                 if edited.get('key')!=key:raise RestoreError('Invalid mount mapping.')
                 if row['editable']:row['target']=edited.get('target')
+            if prior and row['target']!=prior['target']:
+                errors.append('Shared mount must use one identical target: '+key)
             if kind=='external':
                 if not isinstance(row['target'],str) or not row['target'].startswith('/') or '\x00' in row['target'] or '..' in row['target'].split('/'):
                     errors.append('External bind source must be an absolute host path.')
@@ -325,17 +345,19 @@ class RestoreManager:
                 warnings.append('External bind '+str(row['original'])+' → '+str(row['target'])+' must exist on the destination. No contents were copied.')
             elif m['Type']=='volume':
                 valid_name(row['target'])
-                if row['target'] in used_volumes:errors.append('Volume already exists or is repeated: '+row['target'])
+                if row['target'] in used_volumes and (not prior or row['target']!=prior['target']):errors.append('Volume already exists or is repeated: '+row['target'])
                 used_volumes.add(row['target'])
                 if row['target']!=row['original']:warnings.append('Volume renamed: '+str(row['original'])+' → '+row['target'])
             else:
                 warnings.append('Bind data for '+str(row['original'])+' will be stored in a new CBU-managed host path; the in-container destination is unchanged.')
             mounts.append(row)
+            if group is not None and not prior:group['mounts'][key]=row
 
         port_rows=[];used_ports=set()
         for c in self.engine.containers():
             for p in c.get('Ports') or []:
                 if p.get('PublicPort'):used_ports.add((p.get('Type','tcp'),int(p['PublicPort'])))
+        if group is not None:used_ports|=group['ports']
         unavailable=set()
         if probe and host.get('PortBindings'):
             requested=[b.get('HostIp') for values in host['PortBindings'].values() for b in values or [] if b.get('HostIp')]
@@ -380,10 +402,14 @@ class RestoreManager:
                 else:used_ports.add((proto,int(port)))
             if port!=hp:warnings.append('Host port '+(hp or 'auto')+'/'+proto+' → '+(port or 'auto')+' for '+key)
             port_rows.append(row)
+        if group is not None:group['ports']|=used_ports
 
         source_nets=read_json(root/'networks.json')
         endpoints=(src.get('NetworkSettings') or {}).get('Networks') or {}
         targets={n['Name']:n for n in self.engine.networks()}
+        real_targets=set(targets)
+        if group is not None:
+            targets.update({v['name']:v['actual'] for v in group['networks'].values()})
         allocated=[s for n in targets.values() for s in subnet_list(n)]
         network_rows=[];definitions={};used_network_names=set()
         if options is not None and len(options['networks'])!=len(endpoints):
@@ -391,7 +417,11 @@ class RestoreManager:
         for index,(source_name,endpoint) in enumerate(endpoints.items()):
             original_net=source_nets.get(source_name) or {}
             driver=original_net.get('Driver','bridge')
-            target=source_name
+            prior=group['networks'].get(source_name) if group is not None else None
+            target=prior['name'] if prior else source_name
+            if group is not None and not prior and source_name not in BUILTIN:
+                target=suggest(valid_name(source_name),set(targets)|used_network_names)
+                if target!=source_name:warnings.append('Project network '+source_name+' will be isolated as '+target+'.')
             if source_name not in BUILTIN and target in targets and targets[target].get('Driver')!=driver:
                 target=suggest(valid_name(source_name),set(targets)|used_network_names)
             ipam=endpoint.get('IPAMConfig') or {}
@@ -400,13 +430,24 @@ class RestoreManager:
                 selected=options['networks'][index]
                 if selected.get('source')!=source_name:raise RestoreError('Invalid network mapping.')
                 target=valid_name(selected.get('name'));ip4=selected.get('ipv4') or '';ip6=selected.get('ipv6') or ''
+            if prior and target!=prior['name']:
+                errors.append('Shared network must use one identical target: '+source_name)
+            if group is not None and not prior and target not in BUILTIN:
+                if target in real_targets:
+                    errors.append('Project restore requires a new isolated network: '+target)
+                elif target in targets:
+                    errors.append('Different project networks cannot share target '+target)
             if source_name in BUILTIN and target!=source_name:
                 errors.append('Built-in network mode cannot be changed.')
             if target in used_network_names:
                 errors.append('Multiple source networks cannot map to the same target network.')
             used_network_names.add(target)
-            if target in targets:
-                actual=self.engine.inspect_network(target)
+            if prior and target==prior['name']:
+                actual=copy.deepcopy(prior['actual']);create=prior['create']
+                if options is not None and driver in ('macvlan','ipvlan') and selected.get('parent','')!=(actual.get('Options') or {}).get('parent',''):
+                    errors.append('Shared network parent must match: '+source_name)
+            elif target in targets:
+                actual=copy.deepcopy(targets[target]) if target not in real_targets else self.engine.inspect_network(target)
                 create=False
                 if actual.get('Driver')!=driver:
                     errors.append('Network driver conflicts for '+target)
@@ -444,7 +485,7 @@ class RestoreManager:
                         'Options':network_options,'Internal':bool(original_net.get('Internal')),
                         'Attachable':bool(original_net.get('Attachable')),'Labels':clean_labels(original_net.get('Labels'))}
                 if 'EnableIPv4' in original_net:actual['EnableIPv4']=original_net['EnableIPv4']
-                definitions[target]=actual
+                definitions[target]=copy.deepcopy(actual)
             for family,value in ((4,ip4),(6,ip6)):
                 if target in BUILTIN and value:
                     if options is not None:errors.append('Static addressing is not supported on built-in network '+target)
@@ -457,6 +498,15 @@ class RestoreManager:
                     else:errors.append('IP '+str(value)+' is unavailable or outside the subnet of '+target)
                 if family==4:ip4=value
                 else:ip6=value
+            if group is not None:
+                # Reserve static endpoint addresses for remaining project members.
+                reserved=copy.deepcopy(actual)
+                endpoint_reservation={}
+                for family,address in ((4,ip4),(6,ip6)):
+                    if address:endpoint_reservation['IPv'+str(family)+'Address']=address+('/32' if family==4 else '/128')
+                if endpoint_reservation:reserved.setdefault('Containers',{})['cbu-plan-'+original]=endpoint_reservation
+                if not prior or target==prior['name']:
+                    group['networks'][source_name]={'name':target,'actual':reserved,'create':create}
             network_rows.append({'source':source_name,'name':target,'driver':driver,'create':create,'ipv4':ip4,'ipv6':ip6,
                                  'original_ipv4':endpoint.get('IPAddress') or '', 'original_ipv6':endpoint.get('GlobalIPv6Address') or '',
                                  'subnets':[str(n) for n in subnet_list(actual)],'parent':(actual.get('Options') or {}).get('parent','')})
@@ -479,6 +529,9 @@ class RestoreManager:
             return self.public(job)
 
     def update(self,j,stage,progress):
+        if j.get('kind')=='project' and 'member_offset' in j:
+            stage=j['member_label']+': '+stage
+            progress=j['member_offset']+int(progress*j['member_span']/100)
         j.update(status='running',stage=stage,progress=progress)
         self.write_job(j)
 
@@ -510,118 +563,172 @@ class RestoreManager:
                 raise RestoreError('Mount extraction failed. No existing volume was overwritten; check newly created resources.')
         finally:self.remove_helper(j)
 
+    def ensure_image(self,root,image):
+        """Compare portable config identity, not just storage-specific image IDs."""
+        tag=image['tag'];path=root/image['archive']
+        identity=validate_image(path,tag,image['id'],image.get('config_digest'))
+        existing=True
+        try:
+            inspected=self.engine.inspect_image(tag)
+        except DockerNotFound:
+            existing=False
+            self.engine.load_image(path)
+            inspected=self.engine.inspect_image(tag)
+        target_id=inspected.get('Id')
+        if target_id not in identity['identities']:
+            # A classic archive loaded into containerd (or an Engine that
+            # re-serializes a manifest) can receive a new manifest digest.
+            # Re-export without modifying any tag, verify its own linked ID
+            # and require exactly the same portable config digest; no blind
+            # trust in the daemon's ID, tag, or image metadata.
+            try:
+                with tempfile.TemporaryDirectory(prefix='image-check-',dir=self.uploads) as folder:
+                    target=Path(folder)/'image.tar'
+                    with target.open('xb') as out:
+                        self.engine.save_image(tag,GuardedWriter(out,self.root))
+                    validate_image(target,tag,target_id,identity['config_digest'])
+                if self.engine.inspect_image(tag).get('Id')!=target_id:
+                    raise RestoreError('Snapshot image changed during verification.')
+            except (RestoreError,DockerError,StorageFull,OSError,tarfile.TarError,ValueError) as exc:
+                prefix='Snapshot tag exists with a different or unverifiable image. No image was overwritten.' if existing else 'Loaded image could not be verified against the backup.'
+                raise RestoreError(prefix+' '+str(exc)) from exc
+        return tag
+
+    def materialize(self,j,plan,root,shared=None,member_index=0):
+        mf=read_json(root/'manifest.json');src=read_json(root/'container.json')
+        me,dm=self.self_mount()
+        bind_storage=self.bind_storage_mount(me,dm)
+        self.update(j,'Importing Docker image',10)
+        tag=self.ensure_image(root,mf['image'])
+        if shared is not None:j['resources'].setdefault('images',[]).append(tag)
+        else:j['resources']['image']=tag
+        self.write_job(j)
+        for n,definition in plan['network_definitions'].items():
+            if shared is not None and n in shared['networks']:continue
+            self.update(j,'Creating network '+n,20)
+            try:self.engine.inspect_network(n)
+            except DockerNotFound:pass
+            else:raise RestoreError('Network name became occupied: '+n)
+            response=self.engine.create_network({**definition,'CheckDuplicate':True})
+            j['resources']['networks'].append(n);self.write_job(j)
+            if shared is not None:shared['networks'].add(n)
+        rows={r['key']:r for r in plan['mounts']}
+        restored=shared['mounts'] if shared is not None else {};mounts=[]
+        volume_configs=read_json(root/'volumes.json')
+        source_host=src['HostConfig']
+        original_mounts={m.get('Target'):m for m in source_host.get('Mounts') or []}
+        for i,entry in enumerate(mf['mounts']):
+            m=entry['mount'];kind=entry['kind']
+            if m['Type']=='tmpfs':
+                if m['Destination'] not in (source_host.get('Tmpfs') or {}):
+                    mounts.append(copy.deepcopy(original_mounts.get(m['Destination']) or {'Type':'tmpfs','Target':m['Destination']}))
+                continue
+            key=m['Type']+':'+(m.get('Name') or m.get('Source') or m['Destination'])
+            row=rows[key]
+            if key not in restored:
+                self.update(j,'Restoring mount '+str(i+1),35+int(35*i/max(1,len(mf['mounts']))))
+                if kind=='external':
+                    restored[key]=row['target']
+                elif m['Type']=='volume':
+                    name=row['target']
+                    try:self.engine.inspect_volume(name)
+                    except DockerNotFound:pass
+                    else:raise RestoreError('Volume name became occupied: '+name)
+                    old=volume_configs.get(m['Name']) or {}
+                    # Always use a new local volume; reusing NFS/plugin options could overwrite remote data.
+                    self.engine.create_volume({'Name':name,'Driver':'local','Labels':clean_labels(old.get('Labels'))|{'cbu.restore.job':j['id']}})
+                    if (self.engine.inspect_volume(name).get('Labels') or {}).get('cbu.restore.job')!=j['id']:
+                        raise RestoreError('Restore volume ownership could not be verified. No data written.')
+                    j['resources']['volumes'].append(name);self.write_job(j)
+                    target={'Type':'volume','Source':name,'Target':'/cbu-target','VolumeOptions':{'NoCopy':True}}
+                    self.restore_mount(j,root,entry,me,dm,target,i)
+                    restored[key]=name
+                    if old.get('Driver') not in (None,'local') or old.get('Options'):
+                        j['warnings'].append('Source volume '+m['Name']+' restored to a fresh local volume; original storage driver/options recorded in archive.')
+                else:
+                    dest=self.binds/j['id']/(str(member_index).zfill(3)+'-'+str(i).zfill(3) if shared is not None else str(i).zfill(3))
+                    dest.mkdir(mode=0o700,parents=True)
+                    host_dest=self.host_path(dest,bind_storage)
+                    j['resources']['bind_paths'].append(posixpath.join(host_dest,'cbu-source') if kind=='file' else host_dest);self.write_job(j)
+                    self.restore_mount(j,root,entry,me,dm,{'Type':'bind','Source':host_dest,'Target':'/cbu-target'},i)
+                    restored[key]=posixpath.join(host_dest,'cbu-source') if kind=='file' else host_dest
+                    self.write_job(j)
+            config={'Type':m['Type'],'Source':restored[key],'Target':m['Destination'],'ReadOnly':not m.get('RW',True)}
+            if m['Type']=='volume':config['VolumeOptions']={'NoCopy':True}
+            else:
+                prop=m.get('Propagation')
+                if prop in ('private','rprivate','shared','rshared','slave','rslave'):config['BindOptions']={'Propagation':prop}
+                original=(original_mounts.get(m['Destination']) or {}).get('BindOptions') or {}
+                for k in ('NonRecursive','ReadOnlyNonRecursive','ReadOnlyForceRecursive'):
+                    if k in original:config.setdefault('BindOptions',{})[k]=original[k]
+            mounts.append(config)
+        # Copy original tmpfs definitions not listed by Inspect.Mounts.
+        for target,orig in original_mounts.items():
+            if orig.get('Type')=='tmpfs' and target not in {m.get('Target') for m in mounts} and target not in (source_host.get('Tmpfs') or {}):
+                mounts.append(copy.deepcopy(orig))
+        config={k:copy.deepcopy(v) for k,v in src['Config'].items() if k in CONFIG_KEYS and v is not None}
+        config['Image']=tag
+        # Docker may inherit labels from the committed image. Explicit empty
+        # values neutralize old orchestration labels rather than rejoin a live stack.
+        archived_labels=config.get('Labels') or {}
+        image_labels=(read_json(root/'image-snapshot.json').get('Config') or {}).get('Labels') or {}
+        invalid={k:'' for k in set(archived_labels)|set(image_labels) if k.startswith(('com.docker.compose.','com.docker.swarm.','cbu.internal.','cbu.project.'))}
+        config['Labels']=clean_labels(archived_labels)|invalid|{'cbu.restore.job':j['id']}
+        if shared is not None:
+            from .projects import service_name,labels
+            service=service_name(src)
+            # Expose the restored group to Portainer/Compose-aware inventory.
+            # Only identity labels are restored; stale source paths, config hashes,
+            # Swarm metadata and other inherited orchestration labels stay masked.
+            config['Labels'].update({'com.docker.compose.project':shared['name'],
+                                     'com.docker.compose.service':service,
+                                     'cbu.project.name':shared['name'],'cbu.project.service':service,
+                                     'cbu.project.depends_on':labels(src).get('com.docker.compose.depends_on') or labels(src).get('cbu.project.depends_on') or ''})
+        hc={k:copy.deepcopy(v) for k,v in source_host.items() if k in HOST_KEYS and v is not None}
+        hc['Mounts']=mounts;hc['AutoRemove']=False
+        bindings={}
+        for p in plan['ports']:
+            bindings.setdefault(p['key'],[]).append({'HostIp':p['host_ip'],'HostPort':p['host_port'] if p['host_port']!='0' else ''})
+        hc['PortBindings']=bindings
+        endpoint_config={};original_eps=(src.get('NetworkSettings') or {}).get('Networks') or {}
+        for n in plan['networks']:
+            e=original_eps.get(n['source']) or {};end={}
+            if n['name'] not in BUILTIN:
+                if e.get('Aliases'):end['Aliases']=list(e['Aliases'])
+                if shared is not None:
+                    from .projects import service_name
+                    end['Aliases']=list(dict.fromkeys((end.get('Aliases') or [])+[service_name(src),plan['original_name']]))
+                if n['ipv4'] or n['ipv6']:
+                    end['IPAMConfig']={}
+                    if n['ipv4']:end['IPAMConfig']['IPv4Address']=n['ipv4']
+                    if n['ipv6']:end['IPAMConfig']['IPv6Address']=n['ipv6']
+            endpoint_config[n['name']]=end
+        network_mode=source_host.get('NetworkMode') or 'default'
+        if network_mode not in ('default','bridge','host','none'):
+            matched=next((n for n in plan['networks'] if n['source']==network_mode or original_eps.get(n['source'],{}).get('NetworkID')==network_mode),None)
+            if matched:network_mode=matched['name']
+            elif plan['networks']:network_mode=plan['networks'][0]['name']
+            else:raise RestoreError('Original network mode cannot be mapped.')
+        hc['NetworkMode']=network_mode
+        config['HostConfig']=hc
+        if endpoint_config and network_mode not in ('host','none'):
+            config['NetworkingConfig']={'EndpointsConfig':endpoint_config}
+        self.update(j,'Creating container',80)
+        cid=self.engine.create_container(plan['name'],config)
+        if shared is None:
+            j['container_id']=cid;j['resources']['container']=plan['name']
+        else:
+            j['resources'].setdefault('containers',[]).append({'id':cid,'name':plan['name']})
+        self.write_job(j)
+        if shared is None and plan['start']:
+            self.update(j,'Starting restored container',90)
+            self.engine.start_container(cid)
+        return cid
+
     def run(self,j,plan):
         try:
-            root=self.import_path(j['import_id']);mf=read_json(root/'manifest.json');src=read_json(root/'container.json')
-            me,dm=self.self_mount()
-            bind_storage=self.bind_storage_mount(me,dm)
-            self.update(j,'Importing Docker image',10)
-            tag=mf['image']['tag'];image_id=mf['image']['id']
-            try:
-                existing=self.engine.inspect_image(tag)
-                if existing['Id']!=image_id:
-                    raise RestoreError('Snapshot tag exists with a different image. No image was overwritten.')
-            except DockerNotFound:
-                self.engine.load_image(root/mf['image']['archive'])
-            if self.engine.inspect_image(tag)['Id']!=image_id:
-                raise RestoreError('Loaded image identity does not match backup.')
-            j['resources']['image']=tag;self.write_job(j)
-            for n,definition in plan['network_definitions'].items():
-                self.update(j,'Creating network '+n,20)
-                try:self.engine.inspect_network(n)
-                except DockerNotFound:pass
-                else:raise RestoreError('Network name became occupied: '+n)
-                response=self.engine.create_network({**definition,'CheckDuplicate':True})
-                j['resources']['networks'].append(n);self.write_job(j)
-            rows={r['key']:r for r in plan['mounts']}
-            restored={};mounts=[]
-            volume_configs=read_json(root/'volumes.json')
-            source_host=src['HostConfig']
-            original_mounts={m.get('Target'):m for m in source_host.get('Mounts') or []}
-            for i,entry in enumerate(mf['mounts']):
-                m=entry['mount'];kind=entry['kind']
-                if m['Type']=='tmpfs':
-                    if m['Destination'] not in (source_host.get('Tmpfs') or {}):
-                        mounts.append(copy.deepcopy(original_mounts.get(m['Destination']) or {'Type':'tmpfs','Target':m['Destination']}))
-                    continue
-                key=m['Type']+':'+(m.get('Name') or m.get('Source') or m['Destination'])
-                row=rows[key]
-                if key not in restored:
-                    self.update(j,'Restoring mount '+str(i+1),35+int(35*i/max(1,len(mf['mounts']))))
-                    if kind=='external':
-                        restored[key]=row['target']
-                    elif m['Type']=='volume':
-                        name=row['target']
-                        try:self.engine.inspect_volume(name)
-                        except DockerNotFound:pass
-                        else:raise RestoreError('Volume name became occupied: '+name)
-                        old=volume_configs.get(m['Name']) or {}
-                        # Always use a new local volume; reusing NFS/plugin options could overwrite remote data.
-                        self.engine.create_volume({'Name':name,'Driver':'local','Labels':clean_labels(old.get('Labels'))|{'cbu.restore.job':j['id']}})
-                        if (self.engine.inspect_volume(name).get('Labels') or {}).get('cbu.restore.job')!=j['id']:
-                            raise RestoreError('Restore volume ownership could not be verified. No data written.')
-                        j['resources']['volumes'].append(name);self.write_job(j)
-                        target={'Type':'volume','Source':name,'Target':'/cbu-target','VolumeOptions':{'NoCopy':True}}
-                        self.restore_mount(j,root,entry,me,dm,target,i)
-                        restored[key]=name
-                        if old.get('Driver') not in (None,'local') or old.get('Options'):
-                            j['warnings'].append('Source volume '+m['Name']+' restored to a fresh local volume; original storage driver/options recorded in archive.')
-                    else:
-                        dest=self.binds/j['id']/str(i).zfill(3)
-                        dest.mkdir(mode=0o700,parents=True)
-                        host_dest=self.host_path(dest,bind_storage)
-                        j['resources']['bind_paths'].append(posixpath.join(host_dest,'cbu-source') if kind=='file' else host_dest);self.write_job(j)
-                        self.restore_mount(j,root,entry,me,dm,{'Type':'bind','Source':host_dest,'Target':'/cbu-target'},i)
-                        restored[key]=posixpath.join(host_dest,'cbu-source') if kind=='file' else host_dest
-                        self.write_job(j)
-                config={'Type':m['Type'],'Source':restored[key],'Target':m['Destination'],'ReadOnly':not m.get('RW',True)}
-                if m['Type']=='volume':config['VolumeOptions']={'NoCopy':True}
-                else:
-                    prop=m.get('Propagation')
-                    if prop in ('private','rprivate','shared','rshared','slave','rslave'):config['BindOptions']={'Propagation':prop}
-                    original=(original_mounts.get(m['Destination']) or {}).get('BindOptions') or {}
-                    for k in ('NonRecursive','ReadOnlyNonRecursive','ReadOnlyForceRecursive'):
-                        if k in original:config.setdefault('BindOptions',{})[k]=original[k]
-                mounts.append(config)
-            # Copy original tmpfs definitions not listed by Inspect.Mounts.
-            for target,orig in original_mounts.items():
-                if orig.get('Type')=='tmpfs' and target not in {m.get('Target') for m in mounts} and target not in (source_host.get('Tmpfs') or {}):
-                    mounts.append(copy.deepcopy(orig))
-            config={k:copy.deepcopy(v) for k,v in src['Config'].items() if k in CONFIG_KEYS and v is not None}
-            config['Image']=tag
-            config['Labels']=clean_labels(config.get('Labels'))|{'cbu.restore.job':j['id']}
-            hc={k:copy.deepcopy(v) for k,v in source_host.items() if k in HOST_KEYS and v is not None}
-            hc['Mounts']=mounts;hc['AutoRemove']=False
-            bindings={}
-            for p in plan['ports']:
-                bindings.setdefault(p['key'],[]).append({'HostIp':p['host_ip'],'HostPort':p['host_port'] if p['host_port']!='0' else ''})
-            hc['PortBindings']=bindings
-            endpoint_config={};original_eps=(src.get('NetworkSettings') or {}).get('Networks') or {}
-            for n in plan['networks']:
-                e=original_eps.get(n['source']) or {};end={}
-                if n['name'] not in BUILTIN:
-                    if e.get('Aliases'):end['Aliases']=e['Aliases']
-                    if n['ipv4'] or n['ipv6']:
-                        end['IPAMConfig']={}
-                        if n['ipv4']:end['IPAMConfig']['IPv4Address']=n['ipv4']
-                        if n['ipv6']:end['IPAMConfig']['IPv6Address']=n['ipv6']
-                endpoint_config[n['name']]=end
-            network_mode=source_host.get('NetworkMode') or 'default'
-            if network_mode not in ('default','bridge','host','none'):
-                matched=next((n for n in plan['networks'] if n['source']==network_mode or original_eps.get(n['source'],{}).get('NetworkID')==network_mode),None)
-                if matched:network_mode=matched['name']
-                elif plan['networks']:network_mode=plan['networks'][0]['name']
-                else:raise RestoreError('Original network mode cannot be mapped.')
-            hc['NetworkMode']=network_mode
-            config['HostConfig']=hc
-            if endpoint_config and network_mode not in ('host','none'):
-                config['NetworkingConfig']={'EndpointsConfig':endpoint_config}
-            self.update(j,'Creating container',80)
-            cid=self.engine.create_container(plan['name'],config)
-            j['container_id']=cid;j['resources']['container']=plan['name'];self.write_job(j)
-            if plan['start']:
-                self.update(j,'Starting restored container',90)
-                self.engine.start_container(cid)
+            root=self.import_path(j['import_id'])
+            cid=self.materialize(j,plan,root)
             result=self.engine.inspect_container(cid)
             state=result.get('State') or {}
             ns=result.get('NetworkSettings') or {}

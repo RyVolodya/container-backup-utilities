@@ -61,13 +61,14 @@ class Engine:
                     t=tarfile.TarInfo('payload');t.size=len(data);tar.addfile(t,io.BytesIO(data))
                 (dest/'kind.json').write_text('{"kind":"directory"}')
     def commit_container(self,id,tag,pause):
-        self.events.append(('commit',pause));self.snapshot=tag;return 'sha256:committed'
+        self.events.append(('commit',pause));self.snapshot=tag;return 'sha256:'+hashlib.sha256(b'{}').hexdigest()
     def save_image(self,tag,output):
         assert tag==self.snapshot
         self.events.append('save')
         with tarfile.open(fileobj=output,mode='w') as tar:
-            content=b'[{"RepoTags":["test:tag"],"Layers":[]}]'
-            t=tarfile.TarInfo('manifest.json');t.size=len(content);tar.addfile(t,io.BytesIO(content))
+            content=json.dumps([{'RepoTags':[tag],'Config':'config.json','Layers':[]}]).encode()
+            for name,data in [('manifest.json',content),('config.json',b'{}')]:
+                t=tarfile.TarInfo(name);t.size=len(data);tar.addfile(t,io.BytesIO(data))
         return output.tell()
     def create_helper(self,name,config):
         assert config['HostConfig']['NetworkMode']=='none'

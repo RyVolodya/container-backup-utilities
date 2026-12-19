@@ -148,7 +148,7 @@ def test_restore_preserves_configuration(prepared):
     cfg=e.created
     assert cfg['Image']==TAG and 'TEST_SECRET=confidential' in cfg['Env']
     assert cfg['Cmd']==['sleep','3600'] and cfg['Labels']['custom']=='yes'
-    assert 'com.docker.compose.project' not in cfg['Labels']
+    assert not cfg['Labels'].get('com.docker.compose.project')
     assert cfg['HostConfig']['Memory']==134217728
     assert cfg['HostConfig']['CapAdd']==['NET_ADMIN']
     assert cfg['HostConfig']['Tmpfs']['/tmp']=='rw,size=65536'

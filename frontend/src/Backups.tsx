@@ -52,7 +52,7 @@ export function Backups({initialId,onExpired}:{initialId:string|null;onExpired:(
         {j.recovery_needed&&<p className="backup-warning">Source restart or temporary resource cleanup requires attention. Check the original container and retry recovery.</p>}
         {j.status==='completed'&&<div className="job-file"><code>{j.filename}</code><strong>{formatSize(j.size)}</strong></div>}
         {(j.sha256||j.warnings?.length>0)&&<details><summary>Details &amp; checksum</summary>{j.sha256&&<p className="checksum"><strong>SHA-256:</strong> <code>{j.sha256}</code></p>}{j.warnings?.map((w,i)=><p className="muted" key={i}>{w}</p>)}</details>}
-        <div className="job-actions">{j.status==='completed'&&<a className="download-button" href={'/api/backups/'+j.id+'/download'}>↓ Download .cbu</a>}
+        <div className="job-actions">{j.status==='completed'&&<a className="download-button" href={'/api/backups/'+j.id+'/download'}>↓ Download {j.kind==='project'?'.cbp':'.cbu'}</a>}
           {j.recovery_needed&&<button onClick={()=>void action(j.id,'recover')} disabled={working}>Retry recovery</button>}
           {(j.status==='completed'||j.status==='failed')&&!j.recovery_needed&&(deleting===j.id?<><span className="muted">Delete stored archive and record?</span><button className="danger-button" disabled={working} onClick={()=>void action(j.id,'delete')}>Confirm delete</button><button onClick={()=>setDeleting(null)}>Cancel</button></>:<button disabled={working} onClick={()=>setDeleting(j.id)}>Delete</button>)}
         </div>

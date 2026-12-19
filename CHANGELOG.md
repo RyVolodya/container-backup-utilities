@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.4.3 — Project stack identity (pre-release)
+
+- Restore standard Compose project and service identity labels on project members so Portainer can discover the restored group as an external stack.
+- Use the selected destination project name (including conflict-driven renames) and preserve the service identity; keep CBU project labels and DNS aliases.
+- Reserve project names on existing containers, networks and volumes; keep stale Compose paths/configuration hashes and Swarm metadata masked. Standalone restore remains isolated.
+- Original Compose YAML and Portainer stack registration remain outside the runtime archive scope. Existing restored containers are not changed in place.
+- Preserve existing .cbu/.cbp formats and the backup consistency fixes from 0.4.2.
+
+## 0.4.2 — Project backup mount verification (pre-release)
+
+- Fixed false project consistency errors when Docker Inspect returns the same mount descriptors in a different order, particularly for services with multiple mounts.
+- Report real added, removed or modified mount destinations/fields separately from external writable container users and unexpected source restarts.
+- Recheck project membership, runtime start/finish markers and mount configurations before finalizing the coordinated backup; preserve source restart recovery.
+- Added regression tests for reordered mounts, real mount changes, concurrent external writers and unexpected source restarts.
+- Retain image-store compatibility from v0.4.1 and existing .cbu/.cbp archive formats.
+
+## 0.4.1 — Docker image store compatibility (pre-release)
+
+- Fixed false rejection of Docker containerd snapshot IDs during Project Backup and single-container backup/import.
+- Verify the config SHA-256 and linked OCI manifest/index descriptors, including referenced blob digests; retain the single-image/single-tag restriction.
+- Preserve the source Engine ID and record the portable configuration digest. Restore accepts equivalent classic/OCI IDs or re-exports a target image to verify its actual config when an Engine generates another ID.
+- Retain existing snapshot-tag collision protection, archive checksums and v0.2.0–v0.4.0 import compatibility.
+- Add regression tests for classic/OCI identities, nested indexes, altered blobs, unrelated tags, cross-store restore and project backup.
+- Run Docker CI smoke tests with classic and containerd image stores on isolated hosted runners.
+
+## 0.4.0 — Deployed Compose project migration (pre-release)
+
+- Added Projects inventory and coordinated consistent backup for up to 64 deployed Compose or CBU-managed containers. Source shutdown uses reverse dependency order, with a persistent restart journal.
+- Added portable .cbp project bundles with verified .cbu member archives, consistent shared data capture, SHA-256 and validated import.
+- Added group restore with editable name, shared volumes and isolated networks, member ports and static IPv4/IPv6; cross-member duplicate/conflict checks.
+- Restores shared data once, preserves service DNS aliases and recreates deployed services as a CBU-managed project. Original Compose YAML and source tree are not collected.
+- Creates all members before starting them in dependency order, with health/completion condition checks where labels exist. Added member progress and runtime status, actual addresses and ports.
+- Preserved single-container backup and restore formats, database, Compose deployment, and latest/pre-release package workflow.
+- Added mock project tests and Docker Compose integration smoke test to CI. Validate on real Docker hosts before stable release.
+
 ## 0.3.0 — Container restore & migration (pre-release)
 
 - Added authenticated CBU archive import from another server or a local backup, with version and SHA-256 validation, safe member staging, mount tar validation and saved image digest verification.

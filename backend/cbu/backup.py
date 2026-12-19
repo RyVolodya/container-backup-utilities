@@ -97,7 +97,7 @@ class BackupManager:
         for job in self._all():
             if job['status'] == 'completed':
                 shutil.rmtree(self.work / job['id'], ignore_errors=True)
-            if job['status'] in ACTIVE or job.get('restart_needed') or job.get('helper') or job.get('snapshot'):
+            if job['status'] in ACTIVE or job.get('restart_ids') or job.get('restart_needed') or job.get('helper') or job.get('snapshot'):
                 job['status'] = 'failed'
                 job['stage'] = 'Interrupted backup'
                 job['error'] = 'CBU restarted before completing the backup.'
@@ -130,8 +130,8 @@ class BackupManager:
 
     @staticmethod
     def public(job):
-        keys = ('id','container_id','container_name','mode','status','progress','stage','created_at','finished_at','filename','size','sha256','error','warnings')
-        return {**{k: job.get(k) for k in keys}, 'recovery_needed':bool(job.get('restart_needed') or job.get('helper') or job.get('snapshot')) if job['status']=='failed' else False}
+        keys = ('id','kind','member_count','container_id','container_name','mode','status','progress','stage','created_at','finished_at','filename','size','sha256','error','warnings')
+        return {**{k: job.get(k) for k in keys}, 'recovery_needed':bool(job.get('restart_ids') or job.get('restart_needed') or job.get('helper') or job.get('snapshot')) if job['status']=='failed' else False}
 
     def list(self):
         with self.lock:
@@ -140,7 +140,7 @@ class BackupManager:
                     'storage':{'total':shutil.disk_usage(self.root).total,'free':shutil.disk_usage(self.root).free,
                                'used':sum(j.get('size') or 0 for j in values if j['status']=='completed')}}
 
-    def plan(self, cid):
+    def plan(self, cid, project_ids=None):
         me = self.engine.inspect_container(self.self_reference)
         source = self.engine.inspect_container(cid)
         state = source.get('State') or {}
@@ -184,11 +184,11 @@ class BackupManager:
             warnings.append('Host-specific devices or privileged settings may require manual configuration during restore.')
         if str(host.get('NetworkMode','')).startswith('container:') or str(host.get('PidMode','')).startswith('container:') or str(host.get('IpcMode','')).startswith('container:') or host.get('VolumesFrom'):
             warnings.append('Container references another container. A single-container backup does not include its dependencies.')
-        if labels.get('com.docker.compose.project'):
+        if labels.get('com.docker.compose.project') and not project_ids:
             warnings.append('This is a Compose service. Other services, .env and original Compose project files are not included.')
         conflicts = []
         for other in self.engine.containers():
-            if other['Id'] == source['Id'] or other.get('State') not in ('running','paused','restarting'):
+            if other['Id'] == source['Id'] or other['Id'] in (project_ids or ()) or other.get('State') not in ('running','paused','restarting'):
                 continue
             if any(om.get('RW', True) and same_storage(m, om) for m in mounts if not external_mount(m) and not (other['Id']==me['Id'] and managed_source(m)) for om in other.get('Mounts') or []):
                 conflicts.append((other.get('Names') or [other['Id'][:12]])[0].lstrip('/'))
@@ -210,7 +210,7 @@ class BackupManager:
         if mode not in ('consistent','live') or not confirmed:
             raise BackupError('Explicit confirmation and a valid backup mode are required.')
         with self.lock:
-            if self.worker and self.worker.is_alive() or any(j['status'] in ACTIVE or j.get('restart_needed') or j.get('helper') or j.get('snapshot') for j in self._all()):
+            if self.worker and self.worker.is_alive() or any(j['status'] in ACTIVE or j.get('restart_ids') or j.get('restart_needed') or j.get('helper') or j.get('snapshot') for j in self._all()):
                 raise BackupError('A backup or recovery is already in progress. Check Backups for details.')
             plan = self.preflight(cid)
             if mode == 'consistent' and not plan['consistent_available']:
@@ -232,6 +232,20 @@ class BackupManager:
         self._write(job)
 
     def _restart(self, job):
+        # Project journal: restart in dependency order, continuing after a failure.
+        failed=[]
+        for cid in list(job.get('restart_ids') or []):
+            try:
+                if not self.engine.inspect_container(cid)['State'].get('Running'):
+                    self.engine.start_container(cid)
+                if not self.engine.inspect_container(cid)['State'].get('Running'):
+                    raise BackupError('Source container did not restart.')
+                job['restart_ids'].remove(cid)
+                self._write(job)
+            except Exception:
+                failed.append(cid)
+        if failed:
+            raise BackupError('One or more project containers could not be restarted. Retry recovery.')
         if job.get('restart_needed'):
             current = self.engine.inspect_container(job['container_id'])
             if not current['State'].get('Running'):
@@ -386,17 +400,19 @@ class BackupManager:
             (work/'images').mkdir(mode=0o700)
             with os.fdopen(os.open(work/'images'/'image.tar',os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600),'wb') as output:
                 self.engine.save_image(tag,GuardedWriter(output,self.root))
-            # Validate the image-save stream is a readable tar with a Docker/OCI manifest.
-            with tarfile.open(work/'images'/'image.tar',mode='r:') as image_archive:
-                if not any(member.name.lstrip('./') in ('manifest.json','index.json') for member in image_archive):
-                    raise BackupError('The exported image archive has no image manifest.')
+            # Verify classic and OCI identities before finalizing the backup.
+            from .restore_archive import validate_image,RestoreError
+            try:
+                identity=validate_image(work/'images'/'image.tar',tag,image_id)
+            except RestoreError as exc:
+                raise BackupError(str(exc)) from exc
             self._cleanup_snapshot(job)
             self._update(job,85,'Calculating archive checksums')
             files=sorted(p for p in work.rglob('*') if p.is_file())
             checks={p.relative_to(work).as_posix():{'sha256':sha256(p),'size':p.stat().st_size} for p in files}
             manifest={'format':'CBU','format_version':2,'cbu_version':__version__,'created_at':job['created_at'],
                       'backup_id':jid,'mode':job['mode'],'container_id':source['Id'],'container_name':source_name(source),
-                      'image':{'tag':tag,'id':image_id,'archive':'images/image.tar'},'mounts':entries,
+                      'image':{'tag':tag,'id':image_id,'config_digest':identity['config_digest'],'archive':'images/image.tar'},'mounts':entries,
                       'files':checks,'warnings':job['warnings'],'source_docker':self.engine.version()}
             write_json(work/'manifest.json',manifest)
             self._update(job,90,'Compressing and finalizing archive')
@@ -430,7 +446,7 @@ class BackupManager:
     def delete(self,jid):
         with self.lock:
             job=self._read(jid)
-            if job['status'] not in TERMINAL or any(job.get(k) for k in ('restart_needed','helper','snapshot')):
+            if job['status'] not in TERMINAL or any(job.get(k) for k in ('restart_ids','restart_needed','helper','snapshot')):
                 raise BackupError('Finish backup or recovery before deleting this record.')
             try:
                 if (self.work/jid).exists():
