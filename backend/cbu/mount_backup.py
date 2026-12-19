@@ -28,6 +28,10 @@ def reject_special(path):
 def main():
     os.umask(0o077)
     try:
+        mode=SOURCE.lstat().st_mode
+        if stat.S_ISSOCK(mode) or stat.S_ISCHR(mode) or stat.S_ISBLK(mode) or stat.S_ISFIFO(mode):
+            (OUTPUT/'kind.json').write_text(json.dumps({'kind':'external'}),encoding='utf-8')
+            return 0
         reject_special(SOURCE)
         kind = 'directory' if SOURCE.is_dir() else 'file'
         if SOURCE.is_symlink():

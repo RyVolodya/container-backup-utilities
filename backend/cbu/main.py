@@ -1,4 +1,5 @@
 import os
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -7,12 +8,16 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from typing import Literal
 
 from . import __version__
 from .auth import AuthStore, SESSION_SECONDS
 from .backup import BackupManager, BackupError
+from .restore import RestoreManager
+from .restore_archive import RestoreError
+from .storage import ensure_space, GuardedWriter, StorageFull
 from .docker_api import (DockerEngine, DockerError, DockerNotFound, container_summary,
                          container_detail, network_summary, volume_summary)
 
@@ -35,10 +40,42 @@ class BackupRequest(BaseModel):
     confirmed: bool = False
 
 
-def create_app(engine=None, store=None, static_dir=None, backups=None):
+class RestorePort(BaseModel):
+    key: str
+    index: int
+    host_ip: str = Field(max_length=128)
+    host_port: str = Field(max_length=16)
+
+
+class RestoreNetwork(BaseModel):
+    source: str
+    name: str = Field(min_length=1,max_length=128)
+    ipv4: str = Field(default='',max_length=128)
+    ipv6: str = Field(default='',max_length=128)
+    parent: str = Field(default='',max_length=128)
+
+
+class RestoreMount(BaseModel):
+    key: str
+    target: str = Field(max_length=4096)
+
+
+class RestoreRequest(BaseModel):
+    name: str = Field(min_length=1,max_length=128)
+    ports: list[RestorePort] = Field(max_length=2000)
+    networks: list[RestoreNetwork] = Field(max_length=200)
+    mounts: list[RestoreMount] = Field(max_length=1000)
+    start: bool = True
+    confirmed: bool = False
+
+
+def create_app(engine=None, store=None, static_dir=None, backups=None, restores=None):
     engine = engine or DockerEngine()
     store = store or AuthStore(Path(os.getenv('CBU_DATA_DIR', '/data')) / 'cbu.sqlite3')
     backups = backups or BackupManager(engine, store.filename.parent / 'backups')
+    restores = restores or RestoreManager(engine, store.filename.parent, backups.self_reference)
+    operations = threading.RLock()
+    import_guard = threading.Lock()
     secure_cookie = os.getenv('CBU_SECURE_COOKIE', 'false').lower() == 'true'
     static = Path(static_dir or os.getenv('CBU_STATIC_DIR', '/app/static'))
 
@@ -46,10 +83,12 @@ def create_app(engine=None, store=None, static_dir=None, backups=None):
     async def lifespan(app):
         store.init()
         backups.initialize()
+        restores.initialize()
         try:
             yield
         finally:
             backups.close()
+            restores.close()
 
     app = FastAPI(title='Container Backup Utilities', version=__version__, lifespan=lifespan,
                   docs_url=None, redoc_url=None, openapi_url=None)
@@ -68,6 +107,11 @@ def create_app(engine=None, store=None, static_dir=None, backups=None):
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
         return JSONResponse({"detail": "Invalid request fields or length."}, status_code=422)
+
+    @app.exception_handler(RestoreError)
+    @app.exception_handler(StorageFull)
+    async def restore_error(request, exc):
+        return JSONResponse({"detail":str(exc)},status_code=409)
 
     @app.exception_handler(BackupError)
     async def backup_error(request, exc):
@@ -177,7 +221,10 @@ def create_app(engine=None, store=None, static_dir=None, backups=None):
 
     @app.post('/api/backups', status_code=202, dependencies=[Depends(require_user), Depends(csrf)])
     def backup_create(payload: BackupRequest):
-        return backups.start(payload.container_id, payload.mode, payload.confirmed)
+        with operations:
+            if restores.active():
+                raise BackupError("Wait for the restore operation to finish.")
+            return backups.start(payload.container_id, payload.mode, payload.confirmed)
 
     @app.get('/api/backups/{jid}/download', dependencies=[Depends(require_user)])
     def backup_download(jid: str):
@@ -192,7 +239,71 @@ def create_app(engine=None, store=None, static_dir=None, backups=None):
 
     @app.post('/api/backups/{jid}/recover', dependencies=[Depends(require_user), Depends(csrf)])
     def backup_recover(jid: str):
-        return backups.retry_recovery(jid)
+        with operations:
+            if restores.active():
+                raise BackupError("Wait for the restore operation to finish.")
+            return backups.retry_recovery(jid)
+
+    @app.get('/api/restores', dependencies=[Depends(require_user)])
+    def restore_list():
+        return restores.list()
+
+    @app.post('/api/restores/imports', status_code=201, dependencies=[Depends(require_user), Depends(csrf)])
+    async def restore_upload(request: Request, filename: str = 'backup.cbu'):
+        if request.headers.get('content-type','').split(';')[0] != 'application/octet-stream':
+            raise HTTPException(415,'Upload a .cbu archive as application/octet-stream.')
+        if not filename.lower().endswith('.cbu'):
+            raise HTTPException(400,'Choose a .cbu backup file.')
+        if not import_guard.acquire(blocking=False):
+            raise RestoreError('Another archive is being imported.')
+        tmp=restores.upload_path()
+        try:
+            size=0
+            with os.fdopen(os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as f:
+                writer=GuardedWriter(f,restores.root)
+                async for chunk in request.stream():
+                    if chunk:
+                        writer.write(chunk);size+=len(chunk)
+            if not size:
+                raise RestoreError('The uploaded file is empty.')
+            return await run_in_threadpool(restores.ingest,tmp,filename)
+        finally:
+            tmp.unlink(missing_ok=True)
+            import_guard.release()
+
+    @app.post('/api/restores/imports/from-backup/{jid}',status_code=201,dependencies=[Depends(require_user),Depends(csrf)])
+    def restore_local_import(jid:str):
+        if not import_guard.acquire(blocking=False):
+            raise RestoreError('Another archive is being imported.')
+        try:
+            path,name=backups.download(jid)
+            return restores.ingest(path,name)
+        finally:import_guard.release()
+
+    def plan_view(plan):
+        return {k:v for k,v in plan.items() if k!='network_definitions'}
+
+    @app.get('/api/restores/imports/{iid}/plan',dependencies=[Depends(require_user)])
+    def restore_plan(iid:str):
+        with restores.lock:
+            return plan_view(restores.plan(iid))
+
+    @app.post('/api/restores/imports/{iid}/check',dependencies=[Depends(require_user),Depends(csrf)])
+    def restore_check(iid:str,payload:RestoreRequest):
+        with restores.lock:
+            return plan_view(restores.plan(iid,payload.model_dump()))
+
+    @app.post('/api/restores/imports/{iid}/start',status_code=202,dependencies=[Depends(require_user),Depends(csrf)])
+    def restore_start(iid:str,payload:RestoreRequest):
+        with operations:
+            if any(j['status'] in ('queued','running') or j.get('recovery_needed') for j in backups.list()['items']):
+                raise RestoreError('Wait for backup or source recovery to complete.')
+            return restores.start(iid,payload.model_dump(),payload.confirmed)
+
+    @app.post('/api/restores/imports/{iid}/delete',dependencies=[Depends(require_user),Depends(csrf)])
+    def restore_delete(iid:str):
+        restores.delete_import(iid)
+        return {'status':'ok'}
 
     if (static / 'assets').is_dir():
         app.mount('/assets', StaticFiles(directory=static / 'assets'), name='assets')

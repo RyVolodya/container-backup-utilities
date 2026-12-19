@@ -2,123 +2,114 @@
 
 **Backup. Restore. Migrate.**
 
-An open-source, self-hosted Docker backup and recovery project. **v0.2.0 is an experimental backup-engine release**: it creates portable, full single-container archives on a local Linux Docker Engine. In-app restore, conflict resolution and multi-container stacks are planned for later versions.
+An open-source, self-hosted Docker backup and recovery project. **v0.3.0 is an experimental single-container backup and restore release** for local Linux Docker Engines. Install CBU on both servers, make a backup on the source, download the .cbu file, import it on the destination, review the target configuration and restore the container.
 
 ## Features
 
-- Dashboard: container states, image/network/volume counts, Docker Engine information, backup count and storage.
-- Containers: search, filter, IPv4/IPv6, ports, mounts, runtime settings, Compose project/service labels.
-- Networks and volumes: IPAM configuration, attachments, volume references.
-- **Backups:** source preflight, consistent and live modes, image snapshot/export, persistent mount archives, full inspect metadata, staged progress, automatic refresh, download, SHA-256, deletion, and interrupted-work recovery.
-- Existing administrator authentication and SQLite database, password changes, light/dark theme, responsive English UI.
-- Docker Compose single-container deployment, GitHub Actions CI and GHCR release workflow.
+- Authenticated Docker inventory: Dashboard, Containers, Networks, Volumes.
+- Consistent (stop/copy/restart) and Live backup, image snapshot including writable layer, volume and bind-mounted data, full Docker inspect metadata, SHA-256.
+- Restore: upload a verified .cbu or import a local backup; preview and edit name, published ports, network mapping, static IPv4/IPv6, volume names and external bind paths.
+- Source and target remain separate. Existing containers and volumes are never intentionally overwritten.
+- Isolated helper containers copy mount data and check host ports and external host paths.
+- Visible progress, persistent operation history, actual restored ports and IPs.
+- Light/dark English UI, SQLite administrator authentication.
+- Single-container Docker Compose deployment, GitHub Actions CI and GHCR latest/pre-release publication.
 
-## Installation
+## Install
 
-Requirements: Linux Docker Engine with a local Unix socket at /var/run/docker.sock, Docker Compose v2, adequate free space, and access to image/build registries. Linux amd64/arm64 are build targets. Native Linux rootful Docker and local storage are the initial scope; rootless, user-namespace remapping, Docker Desktop, remote engines and Swarm are not validated.
+Linux rootful Docker Engine and Compose v2, local Docker Unix socket, sufficient free disk space, registry access for the build. Linux amd64 and arm64 are build targets. Cross-architecture restore, remote Docker, Swarm, rootless Docker, Docker Desktop and user namespace remapping are not validated.
 
     cd container-backup-utilities
     cp .env.example .env
     chmod 600 .env
     nano .env
 
-Set a unique CBU_ADMIN_PASSWORD of 12–256 characters for the first startup (e.g. generate one using openssl rand -hex 24). Default username: admin. The default web bind is localhost. Use an SSH tunnel if accessing a remote server:
-
-    ssh -L 8090:127.0.0.1:8090 user@DOCKER_SERVER_IP
-
-Alternatively, configure the host's management IP via CBU_BIND_IP. Avoid exposing plain HTTP to untrusted networks. Use HTTPS for network access and set CBU_SECURE_COOKIE=true when HTTPS is enforced.
+Set CBU_ADMIN_PASSWORD to a unique password of 12–256 characters on first startup. Username: admin. Keep the management service on localhost or a restricted management network; use HTTPS for remote access.
 
     docker compose up -d --build
     docker compose ps
     docker compose logs -f cbu
 
-Open <http://127.0.0.1:8090> (local or via tunnel), or the configured management IP/port.
+Open http://127.0.0.1:8090 locally or with an SSH tunnel:
 
-### Installation from GitHub Packages
+    ssh -L 8090:127.0.0.1:8090 user@DOCKER_SERVER_IP
 
-After the associated GitHub Release build has successfully published, set the service image in compose.yaml to one of:
+### GHCR installation / upgrade
 
-- ghcr.io/ryvolodya/container-backup-utilities:latest (stable release channel)
-- ghcr.io/ryvolodya/container-backup-utilities:pre-release (test channel)
-- ghcr.io/ryvolodya/container-backup-utilities:v0.2.0 (exact version tag, if published under that name)
+For an already published test package set the service image in compose.yaml to:
 
-Remove the build: . line, keep the other service/volume settings, and run:
+    image: ghcr.io/ryvolodya/container-backup-utilities:pre-release
+
+Remove the build line. For a published stable package use latest; for a specific release use its exact version tag. Then:
 
     docker compose pull
     docker compose up -d --no-build
 
-Public GHCR packages can be pulled anonymously; a private package requires authorized registry authentication. Creating a release in GitHub triggers the packaged workflow; no package is published by this source archive alone.
+When upgrading an existing installation, keep the same Compose project/directory, .env and existing cbu_data volume. Do not use docker compose down -v or delete the existing data volume. No password reset or user database migration is needed. Do not restart during a backup/restore operation.
 
-### Upgrade from v0.1.0
-
-Keep the same Compose project/directory, .env file, and existing named cbu_data volume. Update the source and Compose configuration (or pull the desired published GHCR image) and recreate the CBU container. The existing SQLite users and sessions do not need migration. Backups are saved under /data/backups inside that same persistent volume.
-
-    docker compose up -d --build
-    # or, for GHCR:
-    # docker compose pull
-    # docker compose up -d --no-build
-
-Never run docker compose down -v as an upgrade step. Do not upgrade/restart CBU during an active backup.
-
-### Configuration
-
-| Variable | Default | Description |
-|---|---|---|
-| CBU_ADMIN_PASSWORD | empty | Initial administrator password (12–256 characters). Required only when the auth database is new. |
-| CBU_BIND_IP | 127.0.0.1 | Host address for published web port. |
-| CBU_PORT | 8090 | External TCP port. |
-| CBU_SECURE_COOKIE | false | Enable for HTTPS only. |
-| CBU_SELF_CONTAINER | container-backup-utilities | Docker name/ID of CBU itself. Change when the Compose container name is changed. |
-| TZ | Europe/Kyiv | Container timezone; GUI dates use browser time. |
-
-After initial database creation, the bootstrap password may be removed from .env and the CBU container recreated. Use Settings to change the stored password.
-
-## Backup operation
-
-1. Open **Backups**, select a source container, or click **Create backup** in its container details.
-2. CBU checks mount types, storage, container state and other running Docker containers with detected writable shared storage.
-3. Select **Consistent backup** or **Live backup** and explicitly confirm.
-4. Monitor stage and progress, then download the completed .cbu archive and record its SHA-256. Delete unwanted stored backups with confirmation.
-
-**Consistent backup** (recommended for databases): CBU requests a normal shutdown for a running source (up to 90 seconds), creates a committed image, copies persistent mounts through short-lived helpers, and restarts the original running container before image export and compression. A source that was stopped before the backup stays stopped. A forced shutdown (exit code 137) is treated as a failure. Stop other writers manually before starting. The check is conservative and cannot detect all host processes, symlink/path aliases, remote volume writers or external application dependencies. Application-level consistency still depends on the application's shutdown behavior.
-
-**Live backup:** Docker may briefly pause processes while committing the writable layer; persistent mount copies then happen while the source is running. These can represent different instants. Database or other actively changing data may be inconsistent or unrecoverable. A GNU tar read/change warning fails the backup rather than publishing a known incomplete result. This mode is not an online database backup tool.
-
-### Storage and safety
-
-- One backup operation at a time; job progress is stage-based, not a byte-level ETA.
-- Backup staging and finished archives live inside /data/backups. Images, data, metadata and the compressed output need temporary disk space at the same time. Keep ample free space. Streamed writes preserve a 256 MiB free-space reserve on the backup filesystem; Docker's own image commit may require additional space in its separate storage root. This is a safeguard, not a guaranteed capacity estimate.
-- Temporary helpers use the installed CBU image, mount the source read-only, write only to the job directory, disable networking, and are cleaned up after use. A random temporary image tag is removed without force after export.
-- A persistent recovery journal records restart obligations and temporary resources. On startup after an interrupted job, CBU attempts recovery and marks the interrupted job failed. Check the original container if CBU reports failure; if needed, start it manually and use **Retry recovery**. CBU cannot restart a source while CBU/Docker/the host is unavailable.
-- No automatic deletion or retention policy in this release. Deleting a backup removes only its local archive and job record, not the original container, volumes or images.
-
-### Archive format v1
-
-A .cbu is a gzip-compressed TAR archive and is **not encrypted**. It is self-contained for the supported source components; the image export contains all saved image layers.
-
-| Path | Contents |
+| Variable | Default |
 |---|---|
-| manifest.json | Format and CBU versions, original name, image reference, mount mapping, per-file SHA-256 and byte size, warnings |
-| container.json | Original Docker Inspect including full Config, HostConfig and NetworkSettings |
-| image-original.json | Original image inspect |
-| image-snapshot.json | Committed image inspect |
-| images/image.tar | Docker image-save stream containing the image and writable-layer snapshot |
-| networks.json | Attached network inspections |
-| volumes.json | Named/anonymous volume inspections |
-| mounts/NNN/data.tar | GNU PAX TAR of directory contents or one bind-mounted file |
-| mounts/NNN/kind.json | Mount kind (directory or file) |
+| CBU_ADMIN_PASSWORD | empty; required when auth DB is new |
+| CBU_BIND_IP | 127.0.0.1 |
+| CBU_PORT | 8090 |
+| CBU_SECURE_COOKIE | false; true for HTTPS |
+| CBU_RESTORED_BIND_HOST_DIR | /var/lib/container-backup-utilities/restored-binds; host storage for restored bind data |
+| CBU_SELF_CONTAINER | container-backup-utilities; change if renamed |
+| TZ | Europe/Kyiv |
 
-The archive deliberately includes environment variable values, labels, confidential configuration and persistent data. Keep it private, store it encrypted at rest externally if needed, and download it only over protected connections. SHA-256 detects corruption but is not a signature or encryption.
+## Source server: Create backup
 
-GNU tar preserves numeric owner/group IDs, modes, symlinks, hard links within each archive, sparse data and requests ACLs, extended attributes and SELinux metadata when accessible. Preservation of filesystem-specific attributes is subject to host security policy and filesystem support; devices, sockets, FIFOs, ephemeral tmpfs, volume subpaths and system/runtime bind mounts are rejected rather than silently skipped. A running CBU container, mounts overlapping its storage, auto-remove containers and Swarm tasks cannot be backed up. Single container backups do not include other containers, original Compose YAML or .env files, external applications, live process memory, physical devices or the host OS. These settings/dependencies may need manual configuration during future restoration.
+1. Open Backups, select the container.
+2. Review preflight details and choose Consistent or Live.
+3. Confirm and create the backup.
+4. Download the .cbu archive and retain its SHA-256.
 
-**Restore is not yet implemented.** Archive creation and image loading can be tested, but do not rely on v0.2.0 as the only disaster recovery backup before validated restoration is available.
+**Consistent:** stops a running source (up to 90 seconds), snapshots image and persistent data, restarts the source before image export/compression. A stopped source remains stopped. Detected concurrent writers to normal shared data block consistent backup. Exit code 137 is treated as a failed graceful stop. External host writers, other containers not detected by Docker metadata and distributed applications are not guaranteed consistent. Use application-native database backups as an additional protection.
 
-## Security
+**Live:** Docker can pause the source briefly during snapshot. Mounted data can change during copying, creating an inconsistent backup. Do not treat it as a transactional online database backup.
 
-CBU connects to the Docker socket. Even when the socket is mounted with :ro, the Docker API can perform administrative host operations. Do not expose CBU directly to the public internet. Use a protected management network, strong credentials and HTTPS. API mutation endpoints require an authenticated administrator and CSRF request header; archive downloads also require authentication. Archive files are created with restrictive permissions. The single administrator has authority over all accessible Docker containers and backup contents.
+**External references:** recognized system bind mounts (/proc, /sys, /dev, /run, /var/run, host root, /var/lib/docker itself, Docker container log directories and /lib/modules) and root socket/device/FIFO binds are saved as references rather than contents. Host runtime, kernel data and socket endpoints cannot be moved. The destination must provide these resources. tmpfs configuration is retained, not its ephemeral contents. Unsupported mount types, volume subpaths, and unsupported special nodes inside ordinary data trees are rejected. CBU cannot back up itself, auto-remove containers, Swarm tasks or ordinary mounts overlapping its own storage.
 
-## Testing
+## Destination server: Restore
+
+1. Install CBU v0.3.0, open **Restore**.
+2. Upload the .cbu from the source server or choose an existing local backup. The import verifies outer paths, each SHA-256, mount TAR safety and image config digest. Backups from v0.2.0 (format 1) are supported; backups from v0.3.0 use format 2.
+3. Select **Prepare restore**, inspect the proposed configuration and any warnings.
+4. Edit the desired name, port, host IP, network name, static addresses, volume name and external bind source path. Use **Check configuration** to revalidate changes.
+5. Select whether to start the container, explicitly confirm the trusted archive and restore configuration, then select **Restore container**.
+6. Observe job progress, actual mapped ports/IPs, container state and any reported health check state. Verify application behavior and logs.
+
+### Conflict resolution
+
+| Conflict | Behavior |
+|---|---|
+| Container name | Suggest an unused name with -restored suffix; editable |
+| Host port | Check Docker-published ports and host TCP listening / UDP-bound ports via a short-lived host-network helper. Suggest auto-allocation (blank or 0); edit to a specific port. |
+| Host IP binding | Probe explicit host bind IPs. If old address cannot be bound, suggest loopback rather than expose on all interfaces. Edit/confirm a suitable IP. |
+| Static IPv4/IPv6 | Check subnet, gateway and Docker network endpoints. Propose another available address or automatic allocation. |
+| Network | Reuse a compatible existing target network or create a missing supported network. For conflicting bridge subnets propose nonoverlapping Docker subnets. |
+| Named/anonymous volume | Create a new local volume; propose a distinct name when occupied. Never write into a pre-existing named volume. |
+| Bind data | Copy to a new isolated host path under the separate CBU-managed restored-bind host directory, preserve the in-container destination and read-only setting. Report the actual host path. |
+| System/external bind | Do not copy the system data. Reattach the same or user-edited host path after checking mount availability. |
+| CPU architecture/OS | Block incompatible image architecture/OS. |
+
+Static IP checks cover Docker network endpoints and IPAM, not all physical network hosts. Macvlan/ipvlan creation retains driver settings and allows editing the parent; verify external LAN addresses and parent interfaces yourself. Default bridge dynamic IPs and dynamic addresses on custom networks may change. Docker is the final authority during network creation, container creation and startup: preflight cannot reserve names, ports or IP addresses against concurrent changes. Host-network applications can have application-level port conflicts not visible in Docker mappings. If a restore fails, new resources are retained and listed for review; no existing resources are removed. Resolve the error before retrying.
+
+### What is retained
+
+Image and writable filesystem, regular mounted data, preserved modes/owner/group/symlinks/hardlinks, requested ACL/xattrs when applicable and supported, environment values, command/entrypoint, user/hostname, exposed ports, DNS, restart policy, CPU/RAM restrictions, healthcheck, security/capabilities, device configuration and other supported Docker HostConfig options. The original complete inspect metadata remains in the archive.
+
+A standalone restore omits Compose/Swarm orchestration labels to avoid attaching to a live orchestration project. Original Compose YAML, other containers and independent services are not part of the backup. Namespace sharing, legacy links and VolumesFrom require dependencies and are rejected. Volume-driver options are archived, but volume data is restored to fresh local volumes rather than reconnecting and overwriting original shared/NFS/plugin storage. Bind host paths change for copied data to avoid overwriting host files; the original path remains in the archive. Host-specific drivers, devices, SELinux/AppArmor configuration, hard-coded addresses, external databases and application dependencies can require manual configuration. CBU does not transfer process memory or whole-host state.
+
+## Storage and protection
+
+Backups are saved under /data/backups; verified imports and restore history under /data/restores. The supplied Compose configuration stores restored bind data in /var/lib/container-backup-utilities/restored-binds on the host (CBU_RESTORED_BIND_HOST_DIR), independent of the CBU configuration volume. With an older Compose file, it falls back to /data/restored-binds; update compose.yaml to use the separate host storage for new restores. Keep the CBU data volume and any restored bind directories. Deleting an imported archive does not delete restored containers or persistent data. Copies and staging may require substantial space; streamed backup/upload/extraction staging keeps a 256 MiB reserve, but image load and mounted volume extraction may need additional space on Docker's own filesystem. Check capacity before copying large databases. Upload using direct CBU or configure any reverse proxy for large binary requests and sufficient timeouts.
+
+Archives are gzip-compressed TAR, unencrypted, containing passwords, keys and private configuration. Only import archives from trusted sources and use protected connections. SHA-256 detects corruption, not malicious substitution. Docker socket access confers administrative host privileges even if the socket bind is marked read-only. The Docker restore plan can preserve privileged mode, capabilities, device access and external host mounts; review before confirmation. Limit CBU to a protected management network.
+
+A single backup or restore can run at a time. Interrupted source backups have a recovery journal for source restart and helper/snapshot cleanup. Interrupted restores are marked failed and newly created resources are retained for manual review. This release is a pre-release: do not rely on CBU as your only disaster recovery mechanism until actual application recovery has been tested.
+
+## Tests
 
     python3 -m venv .venv
     source .venv/bin/activate
@@ -128,16 +119,16 @@ CBU connects to the Docker socket. Even when the socket is mounted with :ro, the
     npm ci
     npm run build
 
-The CI workflow builds the image, tests authenticated inventory and runs an end-to-end backup smoke test on a temporary Alpine container with a named volume, a bind-mounted config file and writable-layer data. It checks the final archive and SHA-256, verifies original-container restart and temporary cleanup, loads the snapshot image and validates its writable-layer contents. The real Docker smoke test must run on a Docker host or in GitHub Actions; the authoring environment had no Docker Engine.
+GitHub Actions includes Docker build, authenticated API smoke tests and an end-to-end backup/import/restore test with Alpine, a persistent named volume, writable-layer file, bind-mounted config file and external Docker socket; it verifies name, port and volume conflicts and compares restored file contents and environment. Run it on an isolated Docker host. Unit tests and production frontend build are verified in the authoring environment, which does not have a live Docker Engine.
 
 ## Roadmap
 
-- **0.1.0:** Docker inventory and basic security.
-- **0.2.0:** Full single-container backup and portable archive.
-- **0.3.0:** Restore engine, target preflight and approved conflict resolution for ports, names, IPs, networks and storage.
-- **0.4.0:** Compose stack backup/restore.
-- **0.5.0:** Scheduling, retention, storage destinations and encryption.
-- **0.6.0:** Direct server-to-server migration.
+- 0.1.0: inventory and authentication.
+- 0.2.0: container backup.
+- 0.3.0: standalone restore, cross-server migration and conflict detection.
+- 0.4.0: Compose stack backup and restore.
+- 0.5.0: scheduled backups, retention, storage and encryption.
+- 0.6.0: direct transfer between CBU installations.
 
 ## License
 

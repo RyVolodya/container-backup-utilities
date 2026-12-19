@@ -29,7 +29,7 @@ export function Backups({initialId,onExpired}:{initialId:string|null;onExpired:(
         {planError&&<div className="alert">{planError}</div>}
         {plan&&<>
           <div className="backup-summary"><strong>{plan.name}</strong><span className="muted">{plan.running?'Running':'Stopped'} · {plan.mounts.length} persistent mount(s)</span><span className="muted">Includes image, writable layer, container and network configuration.</span></div>
-          {plan.mounts.length>0&&<div className="table-wrap"><table><thead><tr><th>Type</th><th>Source</th><th>Destination</th></tr></thead><tbody>{plan.mounts.map((m,i)=><tr key={i}><td>{m.type}</td><td>{m.source}</td><td>{m.destination}</td></tr>)}</tbody></table></div>}
+          {plan.mounts.length>0&&<div className="table-wrap"><table><thead><tr><th>Type</th><th>Source</th><th>Destination</th></tr></thead><tbody>{plan.mounts.map((m,i)=><tr key={i}><td>{m.external?m.type+" (reference only)":m.type}</td><td>{m.source}</td><td>{m.destination}</td></tr>)}</tbody></table></div>}
           {plan.warnings.map((w,i)=><p className="backup-warning" key={i}>{w}</p>)}
           <fieldset className="backup-modes"><legend>Backup mode</legend>
             <label className="mode-card"><input type="radio" name="mode" value="consistent" checked={mode==='consistent'} disabled={!plan.consistent_available||working} onChange={()=>{setMode('consistent');setConfirmed(false);}}/><span><strong>Consistent backup</strong><small className="muted">Gracefully stop a running container, copy its persistent data, then restart it. Recommended for databases.</small></span></label>

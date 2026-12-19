@@ -15,4 +15,11 @@ export interface Detail extends Record<string,unknown>{name:string;state:string;
 export type BackupMode='consistent'|'live';
 export interface BackupJob {id:string;container_id:string;container_name:string;mode:BackupMode;status:'queued'|'running'|'completed'|'failed';progress:number;stage:string;created_at:string;finished_at?:string;filename:string;size?:number;sha256?:string;error?:string;warnings:string[];recovery_needed:boolean}
 export interface BackupList {items:BackupJob[];storage:{used:number;free:number;total:number}}
-export interface BackupPlan {id:string;name:string;running:boolean;mounts:{type:string;source:string;destination:string}[];warnings:string[];consistent_available:boolean;free_bytes:number}
+export interface BackupPlan {id:string;name:string;running:boolean;mounts:{type:string;source:string;destination:string;external:boolean}[];warnings:string[];consistent_available:boolean;free_bytes:number}
+export interface RestoreImport {id:string;filename:string;container_name:string;created_at:string;backup_created_at:string;version:string;mode:string;archive_sha256:string;size:number}
+export interface RestorePort {key:string;index:number;original_host_ip:string;original_host_port:string;host_ip:string;host_port:string}
+export interface RestoreNetwork {source:string;name:string;driver:string;create:boolean;ipv4:string;ipv6:string;original_ipv4:string;original_ipv6:string;subnets:string[];parent:string}
+export interface RestoreMount {key:string;type:string;kind:string;original:string;destinations:string[];target:string;editable:boolean}
+export interface RestorePlan {id:string;name:string;original_name:string;image:string;start:boolean;ports:RestorePort[];networks:RestoreNetwork[];mounts:RestoreMount[];warnings:string[];errors:string[]}
+export interface RestoreJob {id:string;import_id:string;name:string;status:'queued'|'running'|'completed'|'failed';stage:string;progress:number;created_at:string;error?:string;warnings:string[];resources:Record<string,unknown>;container_id?:string;runtime_state?:string;health?:string;actual_ports?:Record<string,{HostIp:string;HostPort:string}[]|null>;runtime_networks?:Record<string,{ipv4:string;ipv6:string}>}
+export interface RestoreList {imports:RestoreImport[];jobs:RestoreJob[]}

@@ -107,7 +107,7 @@ def test_consistent_archive_and_cleanup(manager):
     assert hashlib.sha256(path.read_bytes()).hexdigest()==j['sha256']
     with tarfile.open(path,'r:gz') as tar:
         manifest=json.load(tar.extractfile('manifest.json'))
-        assert manifest['format_version']==1 and len(manifest['mounts'])==2
+        assert manifest['format_version']==2 and len(manifest['mounts'])==2
         assert json.load(tar.extractfile('container.json'))['Config']['Env']==['PASSWORD=confidential']
         assert json.load(tar.extractfile('networks.json'))['bridge']['Name']=='bridge'
         assert json.load(tar.extractfile('volumes.json'))['test-data']['Driver']=='local'
@@ -172,7 +172,7 @@ def test_startup_recovery(manager):
 
 
 def test_unsupported_mounts_and_storage(manager):
-    m,e=manager;e.source['Mounts'][0]['Type']='tmpfs'
+    m,e=manager;e.source['Mounts'][0]['Type']='image'
     with pytest.raises(BackupError,match='Unsupported mount'):m.preflight('test-source')
     e.source['Mounts'][0]={'Type':'bind','Source':str(e.data),'Destination':'/data'}
     with pytest.raises(BackupError,match='overlaps'):m.preflight('test-source')

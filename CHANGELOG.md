@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.0 — Container restore & migration (pre-release)
+
+- Added authenticated CBU archive import from another server or a local backup, with version and SHA-256 validation, safe member staging, mount tar validation and saved image digest verification.
+- Added editable restore wizard with conflict proposals for container and volume names, published ports, target host bind IPs, networks and static IPv4/IPv6.
+- Added Docker image loading, fresh volume creation and restoration, managed bind mount restoration, network creation/reuse, configuration reconstruction and optional startup.
+- System/runtime bind mounts and tmpfs are now preserved as external/configuration-only references rather than blocking backup. The restore wizard checks external host paths.
+- Added port probe for host processes; reports actual restored ports, addresses and runtime state.
+- Preserved backward compatibility with CBU format-1 backups; new archives use format 2.
+- Existing Docker resources are not overwritten intentionally. Failed restore resources are retained for investigation.
+- Expanded CI with an isolated Docker end-to-end backup/import/restore smoke test. Real Docker Engine validation remains necessary before stable release.
+- Preserved the existing SQLite database, data volume, and GHCR latest/pre-release workflow.
+
 ## 0.2.0 — Full Container Backup (pre-release)
 
 - Added the Backup Engine with consistent (stop/restart) and live modes.

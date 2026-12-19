@@ -144,6 +144,35 @@ class DockerEngine:
     def remove_helper(self, cid):
         return self.request('DELETE', '/containers/' + quote(cid, safe='') + '?force=1', timeout=120)
 
+    def create_volume(self, config):
+        return self.request('POST','/volumes/create',body=config,timeout=120)
+
+    def create_network(self, config):
+        return self.request('POST','/networks/create',body=config,timeout=120)
+
+    def create_container(self, name, config):
+        return self.create_helper(name,config)
+
+    def load_image(self, path):
+        conn=UnixConnection(self.path,timeout=3600)
+        try:
+            with open(path,'rb') as data:
+                conn.request('POST',self._versioned('/images/load?quiet=1'),body=data,
+                             headers={'Content-Type':'application/x-tar','Content-Length':str(os.stat(path).st_size)})
+                response=conn.getresponse()
+                if response.status != 200:
+                    raise DockerError(f'Docker image load failed (HTTP {response.status}).')
+                for line in response:
+                    if not line.strip():
+                        continue
+                    event=json.loads(line)
+                    if event.get('error') or event.get('errorDetail'):
+                        raise DockerError('Docker rejected the saved image. Check daemon logs.')
+        except (OSError,http.client.HTTPException,ValueError) as exc:
+            raise DockerError('Image import failed or timed out.') from exc
+        finally:
+            conn.close()
+
 
 def container_summary(c):
     labels = c.get('Labels') or {}

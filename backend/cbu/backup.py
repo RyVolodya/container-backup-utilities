@@ -64,6 +64,15 @@ def same_storage(a, b):
     return (a.get('Type') == b.get('Type') == 'volume' and bool(a.get('Name')) and a.get('Name') == b.get('Name')) or overlap(a.get('Source'), b.get('Source'))
 
 
+def external_mount(m):
+    if m.get('Type') == 'tmpfs':
+        return True
+    if m.get('Type') != 'bind':
+        return False
+    path = posixpath.normpath(m.get('Source') or '')
+    return path in ('/','/var/lib/docker') or any(path == root or path.startswith(root+'/') for root in ('/proc','/sys','/dev','/run','/var/run','/var/lib/docker/containers','/lib/modules'))
+
+
 def source_name(source):
     return (source.get('Name') or source['Id'][:12]).lstrip('/')
 
@@ -147,23 +156,30 @@ class BackupManager:
         if state.get('Status') not in ('running','exited','created') or state.get('Paused') or state.get('Restarting'):
             raise BackupError('Only running, exited or created containers can be backed up.')
         mounts = source.get('Mounts') or []
+        managed_dir=os.getenv('CBU_RESTORED_BINDS_DIR',str(self.root.parent/'restored-binds'))
+        managed_mount=next((m for m in me.get('Mounts') or [] if m.get('Destination')==managed_dir),None)
+        managed_root=posixpath.normpath(managed_mount['Source'] if managed_mount else posixpath.join(data_mount['Source'],'restored-binds'))+'/'
+        def managed_source(m):
+            return m.get('Type')=='bind' and posixpath.normpath(m.get('Source') or '').startswith(managed_root)
+        warnings = []
         for m in mounts:
-            if m.get('Type') not in ('volume','bind'):
+            if m.get('Type') not in ('volume','bind','tmpfs'):
                 raise BackupError('Unsupported mount type: ' + str(m.get('Type')))
-            if not m.get('Source') or not m['Source'].startswith('/') or not m.get('Destination'):
-                raise BackupError('Mount source or destination is not available.')
+            if not m.get('Destination'):
+                raise BackupError('Mount destination is not available.')
+            if external_mount(m):
+                warnings.append('External mount: '+str(m.get('Source') or 'tmpfs')+' → '+m['Destination']+'. Configuration only; contents are not copied.')
+                continue
+            if not m.get('Source') or not m['Source'].startswith('/'):
+                raise BackupError('Mount source is not available.')
             if m.get('Type') == 'volume' and not m.get('Name'):
                 raise BackupError('Unnamed or inaccessible Docker volume.')
-            if same_storage(m, data_mount):
+            if same_storage(m, data_mount) and not managed_source(m):
                 raise BackupError('A source mount overlaps CBU backup storage. Recursive backup is prohibited.')
-            if m.get('Type') == 'bind' and any(overlap(m['Source'], path) for path in ('/proc','/sys','/dev','/run','/var/run')):
-                raise BackupError('System/device/runtime bind mounts are not portable and cannot be backed up.')
         if any((m.get('VolumeOptions') or {}).get('Subpath') or (m.get('VolumeOptions') or {}).get('SubPath') for m in host.get('Mounts') or []):
             raise BackupError('Volume subpaths are not supported in this release.')
-        tmpfs = host.get('Tmpfs') or any(m.get('Type') == 'tmpfs' for m in host.get('Mounts') or [])
-        if tmpfs:
-            raise BackupError('Container uses ephemeral tmpfs data. Remove tmpfs or use another backup method.')
-        warnings = []
+        if host.get('Tmpfs'):
+            warnings.append('tmpfs configuration is preserved; ephemeral contents are not copied.')
         if host.get('Devices') or host.get('DeviceRequests') or host.get('Privileged'):
             warnings.append('Host-specific devices or privileged settings may require manual configuration during restore.')
         if str(host.get('NetworkMode','')).startswith('container:') or str(host.get('PidMode','')).startswith('container:') or str(host.get('IpcMode','')).startswith('container:') or host.get('VolumesFrom'):
@@ -174,7 +190,7 @@ class BackupManager:
         for other in self.engine.containers():
             if other['Id'] == source['Id'] or other.get('State') not in ('running','paused','restarting'):
                 continue
-            if any(om.get('RW', True) and same_storage(m, om) for m in mounts for om in other.get('Mounts') or []):
+            if any(om.get('RW', True) and same_storage(m, om) for m in mounts if not external_mount(m) and not (other['Id']==me['Id'] and managed_source(m)) for om in other.get('Mounts') or []):
                 conflicts.append((other.get('Names') or [other['Id'][:12]])[0].lstrip('/'))
         if conflicts:
             warnings.append('Running containers share writable storage: ' + ', '.join(sorted(conflicts)) + '. Stop them manually for a consistent backup.')
@@ -187,7 +203,7 @@ class BackupManager:
         except StorageFull as exc:
             raise BackupError(str(exc)) from exc
         return {'id':source['Id'], 'name':source_name(source), 'running':bool(source['State'].get('Running')),
-                'mounts':[{'type':m['Type'],'source':m.get('Name') or m['Source'],'destination':m['Destination']} for m in mounts],
+                'mounts':[{'type':m['Type'],'source':m.get('Name') or m['Source'],'destination':m['Destination'],'external':external_mount(m)} for m in mounts],
                 'warnings':warnings, 'consistent_available':not conflicts, 'free_bytes':shutil.disk_usage(self.root).free}
 
     def start(self, cid, mode, confirmed):
@@ -305,10 +321,15 @@ class BackupManager:
             cid = self.engine.create_helper(helper, config)
             self.engine.start_container(cid)
             status=self.engine.wait_container(cid)
-            if status.get('StatusCode')!=0 or status.get('Error') or not (dest/'data.tar').is_file() or not (dest/'kind.json').is_file():
+            if status.get('StatusCode')!=0 or status.get('Error') or not (dest/'kind.json').is_file():
                 error=(dest/'error.txt').read_text(encoding='utf-8')[:300] if (dest/'error.txt').is_file() else 'Mount helper failed.'
                 raise BackupError(error)
             meta=json.loads((dest/'kind.json').read_text())
+            if meta['kind']=='external' and m['Type']=='bind':
+                job['warnings'].append('Special-file bind '+m['Source']+' → '+m['Destination']+' is saved as an external reference.')
+                return {'mount':m,'archive':None,'kind':'external'}
+            if meta['kind'] not in ('directory','file') or not (dest/'data.tar').is_file():
+                raise BackupError('Mount helper did not produce a complete data archive.')
             return {'mount':m,'archive':(dest/'data.tar').relative_to(work).as_posix(),'kind':meta['kind']}
         finally:
             self._cleanup_helper(job)
@@ -355,7 +376,10 @@ class BackupManager:
             entries=[]
             for i,m in enumerate(mounts):
                 self._update(job,25+int(35*i/max(1,len(mounts))),f'Copying mount {i+1} of {len(mounts)}')
-                entries.append(self.copy_mount(job,work,i,m,me,data_mount))
+                if external_mount(m):
+                    entries.append({'mount':m,'archive':None,'kind':'external'})
+                else:
+                    entries.append(self.copy_mount(job,work,i,m,me,data_mount))
             self._update(job,60,'Restarting source (if required)')
             self._restart(job)
             self._update(job,65,'Exporting image and all layers')
@@ -370,7 +394,7 @@ class BackupManager:
             self._update(job,85,'Calculating archive checksums')
             files=sorted(p for p in work.rglob('*') if p.is_file())
             checks={p.relative_to(work).as_posix():{'sha256':sha256(p),'size':p.stat().st_size} for p in files}
-            manifest={'format':'CBU','format_version':1,'cbu_version':__version__,'created_at':job['created_at'],
+            manifest={'format':'CBU','format_version':2,'cbu_version':__version__,'created_at':job['created_at'],
                       'backup_id':jid,'mode':job['mode'],'container_id':source['Id'],'container_name':source_name(source),
                       'image':{'tag':tag,'id':image_id,'archive':'images/image.tar'},'mounts':entries,
                       'files':checks,'warnings':job['warnings'],'source_docker':self.engine.version()}
