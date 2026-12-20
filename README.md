@@ -124,42 +124,25 @@ The classic Docker image store and containerd-backed image store are supported. 
 
 ### Install from GitHub Container Registry
 
-**Recommended: install using only two files.** No repository clone, source build or Compose editing is necessary. The `deploy/` directory contains the ready-to-run GHCR Compose configuration and environment template.
+**Recommended: download only two files from the repository root.** No Git clone or local image build is required.
 
-**1. Download the two files**
-
-Run in a new installation directory on your Docker host:
+**1. Download the configuration files**
 
 ```bash
 mkdir -p container-backup-utilities
 cd container-backup-utilities
 
-curl -fsSL https://raw.githubusercontent.com/RyVolodya/container-backup-utilities/main/deploy/compose.yaml -o compose.yaml
-(umask 077; test -f .env || curl -fsSL https://raw.githubusercontent.com/RyVolodya/container-backup-utilities/main/deploy/env.example -o .env)
-chmod 600 .env
+curl -fsSL https://raw.githubusercontent.com/RyVolodya/container-backup-utilities/main/compose.yaml -o compose.yaml
+curl -fsSL https://raw.githubusercontent.com/RyVolodya/container-backup-utilities/main/.env.example -o .env.example
 ```
 
-Alternatively, download [deploy/compose.yaml](deploy/compose.yaml) and [deploy/env.example](deploy/env.example), place both files in your installation directory and rename `env.example` to `.env`. Keep any existing `.env` when upgrading.
-
-**2. Configure your password**
+**2. Automatically configure the prebuilt GHCR image**
 
 ```bash
-nano .env
+sed -i '/^    build: \.$/d; s|^    image:.*|    image: ghcr.io/ryvolodya/container-backup-utilities:latest|' compose.yaml
 ```
 
-Set `CBU_ADMIN_PASSWORD` to your own strong, unique password (12–256 characters). The password is required on first startup.
-
-```dotenv
-CBU_IMAGE_TAG=latest
-CBU_ADMIN_PASSWORD=
-CBU_BIND_IP=0.0.0.0
-CBU_PORT=8090
-TZ=Europe/Kyiv
-```
-
-Fill in the empty password before starting CBU. The default template binds to all IPv4 interfaces. Restrict access to a trusted management network with a firewall, or set `CBU_BIND_IP=127.0.0.1` for local-only access.
-
-Select a version using `CBU_IMAGE_TAG` in `.env`; no changes to `compose.yaml` are needed.
+This removes the local build directive and selects the published Docker image. No manual editing of the Compose file is necessary.
 
 | Image tag | Channel |
 | --- | --- |
@@ -167,7 +150,28 @@ Select a version using `CBU_IMAGE_TAG` in `.env`; no changes to `compose.yaml` a
 | `v1.0.0` | Pinned first stable release |
 | `pre-release` | Testing channel |
 
-**3. Start CBU**
+To pin a version or use the testing channel, replace `latest` in the command above with the desired tag.
+
+**3. Configure your password**
+
+```bash
+test -f .env || cp .env.example .env
+chmod 600 .env
+nano .env
+```
+
+Set `CBU_ADMIN_PASSWORD` to your own strong, unique password (12–256 characters). The password is required on first startup.
+
+```dotenv
+CBU_ADMIN_PASSWORD=
+CBU_BIND_IP=0.0.0.0
+CBU_PORT=8090
+TZ=Europe/Kyiv
+```
+
+Fill in the empty password before starting CBU. The default template binds to all IPv4 interfaces. Restrict access to a trusted management network with a firewall, or set `CBU_BIND_IP=127.0.0.1` for local-only access. Existing `.env` files are preserved.
+
+**4. Start CBU**
 
 ```bash
 docker compose pull
@@ -216,7 +220,7 @@ docker compose config --images
 ```
 
 - **Source installation:** the root Compose file has a local image name and a build configuration. Do not run `docker compose pull` for that application image. Instead run `docker compose up -d --build` to build and start CBU.
-- **Prebuilt installation:** use the two-file configuration from `deploy/`. The image reference must start with `ghcr.io/ryvolodya/container-backup-utilities:`. Set `CBU_IMAGE_TAG=latest` in `.env` and run `docker compose pull` followed by `docker compose up -d`.
+- **Prebuilt installation:** follow the two-file installation above. Repeat the `sed` command if the Compose file still references the local image. The image reference must be `ghcr.io/ryvolodya/container-backup-utilities:latest` (or your selected version tag). Then run `docker compose pull` followed by `docker compose up -d`.
 
 If the correct GHCR reference is rejected, check the package visibility, selected tag and registry access. A public package does not require a Docker login.
 
@@ -265,7 +269,6 @@ Then open `http://127.0.0.1:8090` in your browser. The initial password is not r
 
 | Environment variable | Example/default | Purpose |
 | --- | --- | --- |
-| `CBU_IMAGE_TAG` | `latest` | Select the GHCR image tag for the two-file deployment |
 | `CBU_ADMIN_PASSWORD` | Empty in template | Required unique admin password for first startup |
 | `CBU_BIND_IP` | `0.0.0.0` in template | Web interface bind address; Compose falls back to `127.0.0.1` if unset |
 | `CBU_PORT` | `8090` | Published web interface port |
@@ -293,7 +296,7 @@ git pull
 docker compose up -d --build
 ```
 
-If using the two-file deployment with a pinned image tag, update `CBU_IMAGE_TAG` in `.env` before pulling. Keep your existing `.env`, Compose project name and data volume. Never use `docker compose down -v` as part of an upgrade. Wait for active backup or restore operations to complete.
+If using a pinned image tag, set the new version in the Compose `image:` line before pulling. Keep your existing `.env`, Compose project name and data volume. Never use `docker compose down -v` as part of an upgrade. Wait for active backup or restore operations to complete.
 
 ## Backup and restore
 
