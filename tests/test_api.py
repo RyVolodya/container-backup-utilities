@@ -39,7 +39,7 @@ def test_requires_auth(context):
     c,_,_=context
     for endpoint in ['dashboard','containers','containers/abc','networks','networks/net','volumes','volumes/db','auth/me']:
         assert c.get('/api/'+endpoint).status_code==401
-    assert c.get('/api/health').json()['version']=='1.0.2'
+    assert c.get('/api/health').json()['version']=='1.0.4'
 
 def test_auth_and_logout(context):
     c,_,_=context
@@ -198,3 +198,34 @@ def test_history_delete_endpoints_require_auth_csrf_and_confirmation(context):
         assert c.post(path,json={'confirmed':True}).status_code==403
         res=c.post(path,json={'confirmed':False},headers=HEADERS)
         assert res.status_code==409 and 'Confirm' in res.json()['detail']
+
+
+def test_dashboard_container_state_groups(context):
+    c,engine,_=context
+    assert sign_in(c).status_code==200
+    fixtures=[
+        ('running','Up 3 hours'),
+        ('running','Up 4 minutes (healthy)'),
+        ('running','Up 4 seconds (health: starting)'),
+        ('running','Up 5 minutes (unhealthy)'),
+        ('exited','Exited (0) 12 seconds ago'),
+        ('exited','Exited (143) 2 minutes ago'),
+        ('exited','Exited (1) 1 hour ago'),
+        ('exited','Exited (137) 2 days ago'),
+        ('created','Created'),
+        ('restarting','Restarting (1) 5 seconds ago'),
+        ('dead','Dead'),
+        ('paused','Up 3 hours (Paused)'),
+        ('removing','Removal In Progress'),
+        ('unknown','Unknown'),
+    ]
+    engine.containers=lambda:[dict(C,Id=str(i),State=state,Status=status) for i,(state,status) in enumerate(fixtures)]
+    dashboard=c.get('/api/dashboard').json()
+    assert dashboard['container_states']=={'running':3,'stopped':3,'error':5,'other':3}
+    assert sum(dashboard['container_states'].values())==dashboard['counts']['containers']==len(fixtures)
+    # Raw states and the legacy recently-created API field remain available.
+    assert dashboard['states']['running']==4
+    assert 'recent' in dashboard
+    engine.containers=lambda:[]
+    dashboard=c.get('/api/dashboard').json()
+    assert dashboard['container_states']=={'running':0,'stopped':0,'error':0,'other':0}

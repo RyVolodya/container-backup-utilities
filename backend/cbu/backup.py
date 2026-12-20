@@ -137,8 +137,9 @@ class BackupManager:
     def list(self):
         with self.lock:
             values = sorted(self._all(), key=lambda x:x['created_at'], reverse=True)
+            capacity=shutil.disk_usage(self.root)
             return {'items':[self.public(j) for j in values],
-                    'storage':{'total':shutil.disk_usage(self.root).total,'free':shutil.disk_usage(self.root).free,
+                    'storage':{'total':capacity.total,'free':capacity.free,
                                'used':sum(j.get('size') or 0 for j in values if j['status']=='completed')}}
 
     def plan(self, cid, project_ids=None):

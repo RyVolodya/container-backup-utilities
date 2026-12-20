@@ -64,7 +64,9 @@ CBU runs as a single Docker container and provides a web interface with backup a
 
 ### Dashboard
 
-Overview of the local Docker Engine, including container states and counts for images, networks and volumes.
+Overview of the local Docker Engine, including summary cards for containers, images, networks and volumes. Two donut charts show the distribution of container states and the total, used and free backup filesystem capacity alongside Docker host details.
+
+The container-state chart counts each container once: running, stopped/created (including normal exit and graceful SIGTERM), error (dead, restarting, unhealthy or abnormal exit), or other/paused when present. The storage chart shows total filesystem capacity and available space; used/unavailable capacity includes other files and reserved space, while actual backup archive bytes are displayed separately.
 
 [![Dashboard — dark theme](screenshots/dashboard.png)](screenshots/dashboard.png)
 
@@ -143,7 +145,7 @@ This removes the local build directive and selects the published Docker image. N
 | Image tag | Channel |
 | --- | --- |
 | `latest` | Latest published stable release (recommended) |
-| `v1.0.2` | Pinned stable release |
+| `v1.0.4` | Pinned stable release |
 | `pre-release` | Testing channel |
 
 To pin a version or use the testing channel, replace `latest` in the command above with the desired tag.
@@ -391,7 +393,7 @@ Mount the export before starting or recreating CBU. Configure folder `nas` in th
 - Connect another CBU installation to the same repository, browse verified archives and select **Import for restore**.
 - Complete the import and restore using the normal container or project workflow.
 
-Local staging space is still required; remote-only streaming is not supported in v1.0.2. A failed transfer retains the local archive. S3-compatible custom endpoints require HTTPS and certificate verification. CBU uses shared storage repositories rather than direct centralized management between CBU servers.
+Local staging space is still required; remote-only streaming is not supported in v1.0.4. A failed transfer retains the local archive. S3-compatible custom endpoints require HTTPS and certificate verification. CBU uses shared storage repositories rather than direct centralized management between CBU servers.
 
 ## Security and limitations
 

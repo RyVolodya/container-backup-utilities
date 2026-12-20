@@ -243,3 +243,16 @@ def test_storage_guard(tmp_path,monkeypatch):
     with (tmp_path/'out').open('wb') as f:
         with pytest.raises(storage.StorageFull):
             storage.GuardedWriter(f,tmp_path).write(b'x')
+
+
+def test_storage_capacity_is_one_filesystem_snapshot(manager,monkeypatch):
+    import shutil
+    b,_=manager
+    calls=[]
+    def capacity(path):
+        calls.append(path)
+        return shutil._ntuple_diskusage(1000,600,300)
+    monkeypatch.setattr(shutil,'disk_usage',capacity)
+    storage=b.list()['storage']
+    assert storage=={'total':1000,'free':300,'used':0}
+    assert len(calls)==1

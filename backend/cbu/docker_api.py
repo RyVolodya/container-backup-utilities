@@ -2,6 +2,7 @@
 import http.client
 import json
 import os
+import re
 import socket
 from urllib.parse import quote, urlencode
 
@@ -179,6 +180,33 @@ class DockerEngine:
             raise DockerError('Image import failed or timed out.') from exc
         finally:
             conn.close()
+
+
+def container_dashboard_states(containers):
+    """Exclusive display groups for the dashboard; never double-count a container.
+
+    Docker's list API provides the runtime state and a status description
+    (including health and the last exit code), without per-container inspection.
+    Exit 143 is SIGTERM and is common during an intentional graceful Docker stop.
+    Paused/transitional/unknown states stay separate rather than imply failure.
+    """
+    result={'running':0,'stopped':0,'error':0,'other':0}
+    for c in containers:
+        state=str(c.get('State') or '').lower()
+        status=str(c.get('Status') or '')
+        exit_code=re.match(r'^Exited\s*\((-?\d+)\)',status,re.IGNORECASE) if state=='exited' else None
+        if state in ('dead','restarting') or (state=='running' and re.search(r'\(unhealthy\)\s*$',status,re.IGNORECASE)):
+            group='error'
+        elif exit_code and int(exit_code[1]) not in (0,143):
+            group='error'
+        elif state=='running':
+            group='running'
+        elif state in ('exited','created'):
+            group='stopped'
+        else:
+            group='other'
+        result[group]+=1
+    return result
 
 
 def container_summary(c):

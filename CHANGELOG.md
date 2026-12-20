@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.4 — Dashboard card icons
+
+- Reuse the exact sidebar icons for Containers and Networks on the Dashboard cards. Use a matching layered Docker image icon for Images (no Images navigation tab).
+
+## 1.0.3 — Dashboard overview
+
+- Replace the container state list and backup capacity details with responsive donut charts. Show total containers, running, stopped, errors, and other/paused states when applicable.
+- Display total, used and free filesystem capacity; report backup archive size separately. Place both charts and Docker host details in one desktop row.
+- Remove Recently created containers from the Dashboard while retaining the legacy API field. Keep the v1.0.2 SFTP CI fixture race fix.
+
 ## 1.0.2 — Unified Backup and Restore
 
 - Move Compose project backup and restore into Backups and Restore; remove the separate Projects tab. Automatically recognize .cbu and .cbp imports, display their type and filter unified histories.

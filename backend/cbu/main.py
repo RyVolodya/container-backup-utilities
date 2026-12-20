@@ -23,7 +23,7 @@ from .schedules import ScheduleManager
 from .remotes import RemoteManager
 from .remote_storage import discover_sftp_host_key
 from .docker_api import (DockerEngine, DockerError, DockerNotFound, container_summary,
-                         container_detail, network_summary, volume_summary)
+                         container_detail, network_summary, volume_summary, container_dashboard_states)
 
 COOKIE = 'cbu_session'
 
@@ -281,6 +281,8 @@ def create_app(engine=None, store=None, static_dir=None, backups=None, restores=
                 'cpus': info.get('NCPU'), 'memory': info.get('MemTotal'), 'storage_driver': info.get('Driver')},
                 'counts': {'containers': len(containers), 'running': states.get('running', 0), 'stopped': states.get('exited', 0)+states.get('created', 0)+states.get('dead', 0),
                            'images': len(images), 'networks': len(networks), 'volumes': len(volumes)}, 'states': states,
+                'container_states': container_dashboard_states(containers),
+                # Keep the legacy API field for clients; the Dashboard no longer displays it.
                 'recent': [container_summary(c) for c in sorted(containers, key=lambda x: x.get('Created', 0), reverse=True)[:8]],
                 'warnings': warnings, 'backups': backups.list()}
 
