@@ -7,7 +7,7 @@ from .backup import now
 from .docker_api import DockerError
 from .restore import valid_name,suggest
 from .restore_archive import RestoreError,read_json
-from .projects import occupied_project_names,member_root,ordered,service_name,source_name
+from .projects import occupied_project_names,member_root,ordered,pid_targets,service_name,source_name
 from .storage import StorageFull
 
 LOG=logging.getLogger(__name__)
@@ -19,6 +19,7 @@ def plan_project(manager,iid,options=None):
     if manifest.get('format')!='CBU-PROJECT':raise RestoreError('Select a verified project archive.')
     sources=[read_json(member_root(root,m['index'])/'container.json') for m in manifest['members']]
     order,conditions,warnings=ordered(sources)
+    targets=pid_targets(sources)
     warnings=list(manifest.get('warnings') or [])+warnings
     names=occupied_project_names(manager.engine)
     original=valid_name(manifest['project_name'])
@@ -35,8 +36,11 @@ def plan_project(manager,iid,options=None):
     context={'names':set(),'ports':set(),'mounts':{},'networks':{},'image_targets':set(),'stack_name':name,'restore_group':uuid.uuid4().hex}
     plans={}
     for index in order:
-        p=manager.plan(iid,edits.get(index),root=member_root(root,index),group=context)
+        p=manager.plan(iid,edits.get(index),root=member_root(root,index),group=context,pid_target_index=targets.get(index))
         p.update(index=index,service=service_name(sources[index]),dependencies=conditions[index],stack_name=name)
+        if index in targets:
+            p['pid_target_index']=targets[index]
+            p['warnings'].append('PID namespace will be joined to restored container '+plans[targets[index]]['name']+'.')
         plans[index]=p
         errors.extend(p['name']+': '+e for e in p['errors'])
     for index in order:
@@ -101,7 +105,7 @@ def wait_condition(manager,job,entry,condition,timeout=180):
 
 
 def run_project(manager,job,plan):
-    shared={'name':plan['name'],'mounts':{},'networks':set()}
+    shared={'name':plan['name'],'mounts':{},'networks':set(),'pid_containers':{}}
     by_index={m['index']:m for m in job['members']}
     choices={p['index']:p for p in plan['members']}
     count=len(choices)
@@ -113,6 +117,7 @@ def run_project(manager,job,plan):
             job.update(member_offset=int(75*i/count),member_span=max(1,int(75/count)),member_label=entry['name'])
             manager.write_job(job)
             cid=manager.materialize(job,p,member_root(root,p['index']),shared,p['index'])
+            shared['pid_containers'][p['index']]=cid
             entry['id']=cid;entry['state']='created';manager.write_job(job)
         for k in ('member_offset','member_span','member_label'):job.pop(k,None)
         # All containers, volumes and networks exist before any service starts.

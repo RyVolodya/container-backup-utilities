@@ -185,7 +185,7 @@ class BackupManager:
             warnings.append('tmpfs configuration is preserved; ephemeral contents are not copied.')
         if host.get('Devices') or host.get('DeviceRequests') or host.get('Privileged'):
             warnings.append('Host-specific devices or privileged settings may require manual configuration during restore.')
-        if str(host.get('NetworkMode','')).startswith('container:') or str(host.get('PidMode','')).startswith('container:') or str(host.get('IpcMode','')).startswith('container:') or host.get('VolumesFrom'):
+        if str(host.get('NetworkMode','')).startswith('container:') or (not project_ids and str(host.get('PidMode','')).startswith('container:')) or str(host.get('IpcMode','')).startswith('container:') or host.get('VolumesFrom'):
             warnings.append('Container references another container. A single-container backup does not include its dependencies.')
         if labels.get('com.docker.compose.project') and not project_ids:
             warnings.append('This is a Compose service. Other services, .env and original Compose project files are not included.')

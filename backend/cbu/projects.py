@@ -19,7 +19,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 from . import __version__
 from .backup import BackupError, ACTIVE, now, write_json, sha256, source_name, external_mount, overlap
-from .docker_api import DockerError
+from .docker_api import DockerError,DockerNotFound
 from .restore_archive import RestoreError, stage_archive, read_json, validate_image, META_LIMIT, HEX
 from .storage import GuardedWriter, ensure_space, StorageFull
 
@@ -65,6 +65,50 @@ def dependencies(c):
     return result
 
 
+def pid_reference(c):
+    mode=(c.get('HostConfig') or {}).get('PidMode') or ''
+    return mode[len('container:'):] if mode.startswith('container:') else None
+
+
+def reference_matches(ref,sources):
+    """Match archived Docker container IDs or names, never a host-side lookup."""
+    if not ref:return []
+    ref=ref.lstrip('/')
+    return [i for i,c in enumerate(sources)
+            if c['Id']==ref or source_name(c)==ref
+            or (re.fullmatch(r'[0-9a-f]{1,64}',ref) and c['Id'].startswith(ref))]
+
+
+def pid_targets(sources):
+    targets={}
+    for i,c in enumerate(sources):
+        ref=pid_reference(c)
+        if ref is None:continue
+        matches=reference_matches(ref,sources)
+        if len(matches)!=1:
+            raise RestoreError(source_name(c)+': PID namespace target is missing from the project or ambiguous. Back up the complete project.')
+        target=matches[0]
+        if target==i:
+            raise RestoreError(source_name(c)+': PID namespace cannot reference itself.')
+        targets[i]=target
+    for i,target in targets.items():
+        if target in targets or (sources[target].get('HostConfig') or {}).get('PidMode')=='host':
+            raise RestoreError(source_name(sources[i])+': chained or host PID namespace targets are not supported; share a private project container PID namespace directly.')
+    return targets
+
+
+def verify_external_pid_users(manager,sources):
+    """Do not stop a PID owner while another running container depends on it."""
+    ids={c['Id'] for c in sources}
+    for c in manager.engine.containers():
+        if c['Id'] in ids or c.get('State') not in ('running','paused','restarting'):continue
+        try:other=manager.engine.inspect_container(c['Id'])
+        except DockerNotFound:continue # Container was removed during enumeration.
+        ref=pid_reference(other)
+        if ref is not None and reference_matches(ref,sources):
+            raise BackupError(source_name(other)+': external PID namespace user of this project. Stop it before backing up the project.')
+
+
 def ordered(sources):
     by_service={}
     warnings=[]
@@ -83,6 +127,15 @@ def ordered(sources):
                 continue
             edges[i].update(targets)
             conditions[i].extend({**dep,'index':j} for j in targets)
+    for i,target in pid_targets(sources).items():
+        edges[i].add(target)
+        # PID sharing always requires a running owner, even without Compose labels
+        # or when a Compose dependency is optional.
+        if any(d['index']==target and d['condition']=='service_completed_successfully' for d in conditions[i]):
+            raise RestoreError(source_name(sources[i])+': a PID namespace owner must remain running, not complete successfully.')
+        started=next((d for d in conditions[i] if d['index']==target and d['condition']=='service_started'),None)
+        if started:started['required']=True
+        else:conditions[i].append({'service':service_name(sources[target]),'index':target,'condition':'service_started','required':True})
     result=[]
     while len(result)<len(sources):
         ready=[i for i in edges if i not in result and edges[i].issubset(result)]
@@ -140,15 +193,27 @@ def backup_plan(manager,name):
     try:
         order,_,warn=ordered(sources);warnings.extend(warn)
         check_overlapping_mounts(sources)
-    except RestoreError as exc:
+        targets=pid_targets(sources)
+        for i,target in targets.items():
+            try:actual=manager.engine.inspect_container(pid_reference(sources[i]).lstrip('/'))
+            except DockerNotFound as exc:
+                raise RestoreError(source_name(sources[i])+': PID namespace owner cannot be resolved on the source Docker engine.') from exc
+            if actual['Id']!=sources[target]['Id']:
+                raise RestoreError(source_name(sources[i])+': PID namespace owner does not match the project member.')
+            if sources[i]['State'].get('Running') and not sources[target]['State'].get('Running'):
+                raise RestoreError(source_name(sources[i])+': running PID namespace user has a stopped owner.')
+        if not errors:verify_external_pid_users(manager,sources)
+    except (RestoreError,BackupError,DockerError) as exc:
         errors.append(str(exc));order=list(range(len(sources)))
     for c in sources:
         hc=c['HostConfig']
-        if any(str(hc.get(k,'')).startswith('container:') for k in ('NetworkMode','IpcMode','PidMode')) or hc.get('Links') or hc.get('VolumesFrom'):
-            errors.append(source_name(c)+': container namespace sharing, legacy links and VolumesFrom are not yet portable.')
+        if any(str(hc.get(k,'')).startswith('container:') for k in ('NetworkMode','IpcMode')) or hc.get('Links') or hc.get('VolumesFrom'):
+            errors.append(source_name(c)+': Network/IPC namespace sharing, legacy links and VolumesFrom are not yet portable.')
     if not sources:errors.append('No supported project members.')
-    if not errors and not any(dependencies(c) for c in sources):
+    if not errors and not any(dependencies(c) or pid_reference(c) is not None for c in sources):
         warnings.append('No explicit dependency metadata found. Stable name order will be used.')
+    if not errors and any(pid_reference(c) is not None for c in sources):
+        warnings.append('Shared PID namespaces are preserved within the project. Running PID owners receive SIGCONT after their users stop, before graceful shutdown.')
     warnings.append('All running project containers are stopped together for a consistent backup, then restarted in dependency order. External host writers are not detected.')
     warnings.append('Only deployed containers and attached resources are captured; original Compose YAML, .env files and undeployed services are not included.')
     ensure_space(manager.root)
@@ -238,6 +303,8 @@ def verify_stopped_member(manager,source,mounts,expected,marker):
         raise BackupError('Project member restarted or changed runtime state during backup: '+name+'. Stop external restart automation and retry.')
     if current.get('Id')!=source['Id'] or project_name(current)!=project_name(source) or current.get('Image')!=source.get('Image') or source_name(current)!=name:
         raise BackupError('Project member identity changed during backup: '+name)
+    if pid_reference(current)!=pid_reference(source):
+        raise BackupError('Project PID namespace configuration changed during backup: '+name)
     changes=mount_changes(mounts,current_mounts)
     if changes:
         raise BackupError('Project mount configuration changed for '+name+': '+ '; '.join(changes))
@@ -259,10 +326,16 @@ def run_backup(manager,job,expected):
         # Persist all originally running IDs before any stop. Recovery ignores IDs already running.
         manager._write(job)
         stopped_markers={}
+        pid_owners=set(pid_targets(sources).values())
         for index in reversed(order):
             source=sources[index]
             if source['State'].get('Running'):
                 manager._update(job,5,'Stopping '+source_name(source))
+                verify_external_pid_users(manager,[source])
+                if index in pid_owners:
+                    # Namespace users are stopped first. A spool guard (for example)
+                    # may have sent SIGSTOP to PID 1; resume it for graceful shutdown.
+                    manager.engine.resume_container_process(source['Id'])
                 manager.engine.stop_container(source['Id'])
                 stopped=manager.engine.inspect_container(source['Id'])
                 state=stopped['State']

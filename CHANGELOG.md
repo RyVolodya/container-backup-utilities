@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.1 — Project PID namespace support
+
+- Support complete backups/restores of project containers sharing a private PID namespace, including Simple NetFlow Server collector, backend and spool guard.
+- Infer required startup dependencies from Docker PID references, stop dependents before owners, restart in dependency order and map old references to newly created container IDs. Resume suspended PID owners before graceful shutdown.
+- Reject missing, ambiguous, external, chained and cyclic PID dependencies; keep other container namespace/link/VolumesFrom protections.
+- Add unit and Docker integration coverage, retain previous CI fixes and document installation and limitations. Archive formats remain unchanged.
+
 ## 1.0.0 — First stable release
 
 - Promote the working v0.6.2 baseline to the first stable release, preserving container and project backup/restore, stack identity, scheduled backups, retention, Telegram notifications and remote storage (SFTP, SMB, NFS and S3).

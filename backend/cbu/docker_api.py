@@ -118,6 +118,9 @@ class DockerEngine:
     def stop_container(self, cid):
         return self.request('POST', '/containers/' + quote(cid, safe='') + '/stop?t=90', timeout=120)
 
+    def resume_container_process(self, cid):
+        return self.request('POST', '/containers/' + quote(cid, safe='') + '/kill?signal=SIGCONT', timeout=30)
+
     def start_container(self, cid):
         return self.request('POST', '/containers/' + quote(cid, safe='') + '/start', timeout=120)
 

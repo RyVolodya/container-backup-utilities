@@ -39,11 +39,15 @@ class SourceEngine(BEngine):
         return values
     def inspect_container(self,id):
         if id in self.members:return copy.deepcopy(self.members[id])
+        matches=[c for c in self.members.values() if c['Name'].lstrip('/')==id.lstrip('/')]
+        if len(matches)==1:return copy.deepcopy(matches[0])
         return super().inspect_container(id)
     def inspect_network(self,id):
         return {'Name':'demo_default','Id':'net','Driver':'bridge','IPAM':{'Config':[{'Subnet':'172.25.0.0/24','Gateway':'172.25.0.1'}]}}
     def stop_container(self,id):
         self.events.append('stop-'+id);self.members[id]['State'].update(Running=False,Status='exited')
+    def resume_container_process(self,id):
+        self.events.append('resume-'+id)
     def start_container(self,id):
         if id in self.members:
             if self.fail_start and id=='db':raise BackupError('Simulated restart failure')
@@ -71,7 +75,7 @@ class TargetEngine(REngine):
     def create_container(self,name,cfg):
         cid='id-'+name
         self.created_configs[name]=cfg
-        self.instances[cid]={'Id':cid,'Names':['/'+name],'Image':self.images[cfg['Image']]['Id'],'Labels':cfg['Labels'],'State':{'Status':'created','Running':False},'NetworkSettings':{}}
+        self.instances[cid]={'Id':cid,'Names':['/'+name],'Image':self.images[cfg['Image']]['Id'],'Labels':cfg['Labels'],'HostConfig':cfg['HostConfig'],'State':{'Status':'created','Running':False},'NetworkSettings':{}}
         return cid
     def start_container(self,cid):
         if cid in self.instances and cid!='existing':
@@ -335,3 +339,119 @@ def test_mount_changes_detects_added_removed_and_duplicates():
     assert mount_changes([one],[one,two])==['/etc/localtime (added)']
     assert mount_changes([one,two],[one])==['/etc/localtime (removed)']
     assert mount_changes([one],[one,one])==['/data (mount entries changed)']
+
+
+def test_pid_project_migration(project,tmp_path):
+    """Two PID users, including one without Compose depends_on metadata."""
+    b,e=project
+    guard=copy.deepcopy(e.members['web'])
+    guard.update(Id='guard',Name='/demo-guard')
+    guard['Config']['Labels'].update({'com.docker.compose.service':'guard','com.docker.compose.depends_on':''})
+    guard['HostConfig']['PortBindings']={}
+    guard['HostConfig']['PidMode']='container:/demo-db'
+    guard['NetworkSettings']['Networks']['demo_default']['IPAMConfig']['IPv4Address']='172.25.0.12'
+    e.members['guard']=guard
+    e.members['web']['HostConfig']['PidMode']='container:db'
+    p,_,_=backup_plan(b,'demo')
+    assert not p['errors'],p
+    assert p['startup_order']==['demo-db','demo-guard','demo-web']
+    start_backup(b,'demo',True);j=wait(b)
+    assert j['status']=='completed',j
+    assert e.events[:4]==['stop-web','stop-guard','resume-db','stop-db']
+    assert e.events[-3:]==['start-db','start-guard','start-web']
+    path,name=b.download(j['id'])
+    dest=tmp_path/'pid-target';dest.mkdir()
+    target=TargetEngine(dest);r=RestoreManager(target,dest,'self');r.initialize()
+    iid=r.ingest(path,name)['id']
+    p=plan_project(r,iid)
+    assert not p['errors'],p
+    db,guard,web=p['members']
+    for m in (guard,web):
+        assert m['pid_target_index']==db['index']
+        assert any(d['index']==db['index'] and d['condition']=='service_started' and d['required'] for d in m['dependencies'])
+    assert read_json(member_root(r.import_path(iid),web['index'])/'container.json')['HostConfig']['PidMode']=='container:db'
+    assert any('complete Project' in err for err in r.plan(iid,root=member_root(r.import_path(iid),web['index']))['errors'])
+    payload={'name':p['name'],'members':[{'index':m['index'],**options(m)} for m in p['members']]}
+    payload['members'][0]['start']=False
+    assert any('must be started' in err for err in plan_project(r,iid,payload)['errors'])
+    payload['members'][0]['start']=True
+    # User-supplied target indexes must not control namespace selection.
+    payload['members'][1]['pid_target_index']=web['index']
+    # Rename the owner to confirm binding uses its newly created ID, not original name.
+    payload['members'][0]['name']='new-collector'
+    start_project(r,iid,payload,True);r.worker.join(10)
+    job=r.list()['jobs'][0]
+    assert job['status']=='completed',job
+    assert target.start_order[0]=='id-new-collector'
+    for m in (guard,web):
+        assert target.created_configs[m['name']]['HostConfig']['PidMode']=='container:id-new-collector'
+    assert target.volume_extracts==1
+
+
+@pytest.mark.parametrize('ref', ['missing','web',''])
+def test_pid_bad_reference_blocked(project,ref):
+    b,e=project;e.members['web']['HostConfig']['PidMode']='container:'+ref
+    assert backup_plan(b,'demo')[0]['errors']
+    assert not e.events
+
+
+def test_pid_cycle_and_conflicting_conditions(project):
+    b,e=project
+    e.members['db']['Config']['Labels']['com.docker.compose.depends_on']='web:service_started:false'
+    e.members['web']['Config']['Labels']['com.docker.compose.depends_on']=''
+    e.members['web']['HostConfig']['PidMode']='container:db'
+    with pytest.raises(RestoreError,match='cycle'):ordered(list(e.members.values()))
+    e.members['db']['Config']['Labels']['com.docker.compose.depends_on']=''
+    e.members['web']['Config']['Labels']['com.docker.compose.depends_on']='db:service_completed_successfully:false'
+    with pytest.raises(RestoreError,match='must remain running'):ordered(list(e.members.values()))
+
+
+def test_external_pid_user_blocks_shutdown(project,monkeypatch):
+    b,e=project
+    original_list=e.containers
+    original_inspect=e.inspect_container
+    outside=copy.deepcopy(e.members['web'])
+    outside.update(Id='external',Name='/external',Mounts=[])
+    outside['HostConfig']['PidMode']='container:db'
+    monkeypatch.setattr(e,'containers',lambda:original_list()+[{'Id':'external','State':'running','Mounts':[]}])
+    monkeypatch.setattr(e,'inspect_container',lambda id:copy.deepcopy(outside) if id=='external' else original_inspect(id))
+    assert any('external PID namespace user' in error for error in backup_plan(b,'demo')[0]['errors'])
+    assert not e.events
+
+
+@pytest.mark.parametrize('field,value',[('NetworkMode','container:db'),('IpcMode','container:db'),('Links',['db:db']),('VolumesFrom',['db'])])
+def test_other_container_references_still_blocked(project,field,value):
+    b,e=project;e.members['web']['HostConfig'][field]=value
+    assert backup_plan(b,'demo')[0]['errors']
+
+
+def test_pid_ambiguous_prefix():
+    from cbu.projects import pid_targets
+    sources=[{'Id':'abcdef123','Name':'a','HostConfig':{}},
+             {'Id':'abcdef456','Name':'b','HostConfig':{}},
+             {'Id':'other','Name':'c','HostConfig':{'PidMode':'container:abcdef'}}]
+    with pytest.raises(RestoreError,match='ambiguous'):pid_targets(sources)
+
+
+def test_running_pid_user_with_stopped_owner_blocked(project):
+    b,e=project
+    e.members['web']['HostConfig']['PidMode']='container:db'
+    e.members['db']['State'].update(Running=False,Status='exited')
+    assert any('stopped owner' in err for err in backup_plan(b,'demo')[0]['errors'])
+
+
+def test_pid_owner_cannot_be_host_or_chain(project):
+    _,e=project
+    e.members['web']['HostConfig']['PidMode']='container:db'
+    e.members['db']['HostConfig']['PidMode']='host'
+    with pytest.raises(RestoreError,match='host PID'):ordered(list(e.members.values()))
+    e.members['db']['HostConfig']['PidMode']='container:web'
+    with pytest.raises(RestoreError,match='chained'):ordered(list(e.members.values()))
+
+
+def test_live_pid_resolution_mismatch(project,monkeypatch):
+    b,e=project
+    e.members['web']['HostConfig']['PidMode']='container:demo-db'
+    inspect=e.inspect_container
+    monkeypatch.setattr(e,'inspect_container',lambda id:dict(e.members['db'],Id='other-owner') if id=='demo-db' else inspect(id))
+    assert any('does not match' in err for err in backup_plan(b,'demo')[0]['errors'])

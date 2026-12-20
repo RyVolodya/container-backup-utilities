@@ -272,7 +272,7 @@ class RestoreManager:
                 try:self.engine.remove_helper(cid)
                 except DockerError:LOG.warning('External bind probe cleanup failed: %s',name)
 
-    def plan(self,iid,options=None,probe=True,root=None,group=None):
+    def plan(self,iid,options=None,probe=True,root=None,group=None,pid_target_index=None):
         root=root or self.import_path(iid)
         if read_json(root/'manifest.json').get('format')!='CBU':
             raise RestoreError('Use Projects to restore a project archive.')
@@ -285,8 +285,10 @@ class RestoreManager:
         errors=[];warnings=list(mf.get('warnings') or [])
         if image.get('Os','linux')!='linux' or arch(image.get('Architecture'))!=arch(info.get('Architecture')):
             errors.append('Image CPU architecture or OS is incompatible with this Docker host.')
-        if any(str(host.get(k,'')).startswith('container:') for k in ('NetworkMode','IpcMode','PidMode')) or host.get('VolumesFrom') or host.get('Links'):
-            errors.append('Container namespace sharing, links or VolumesFrom require the referenced containers. Restore those dependencies separately.')
+        if any(str(host.get(k,'')).startswith('container:') for k in ('NetworkMode','IpcMode')) or host.get('VolumesFrom') or host.get('Links'):
+            errors.append('Network/IPC namespace sharing, links or VolumesFrom are not supported.')
+        if str(host.get('PidMode','')).startswith('container:') and (group is None or pid_target_index is None):
+            errors.append('PID namespace sharing requires a complete Project backup and restore.')
         if host.get('Devices') or host.get('DeviceRequests') or host.get('Privileged'):
             warnings.append('Original privileged/device settings will be preserved. Device paths and permissions must exist on this host.')
         if host.get('NetworkMode')=='host':
@@ -632,6 +634,11 @@ class RestoreManager:
 
     def materialize(self,j,plan,root,shared=None,member_index=0):
         mf=read_json(root/'manifest.json');src=read_json(root/'container.json')
+        pid_target_id=None
+        if str(src['HostConfig'].get('PidMode','')).startswith('container:'):
+            if shared is None or plan.get('pid_target_index') not in shared.get('pid_containers',{}):
+                raise RestoreError('PID namespace owner has not been created in this project.')
+            pid_target_id=shared['pid_containers'][plan['pid_target_index']]
         me,dm=self.self_mount()
         bind_storage=self.bind_storage_mount(me,dm)
         self.update(j,'Importing Docker image',10)
@@ -758,6 +765,7 @@ class RestoreManager:
                                      'cbu.project.name':stack,'cbu.project.service':service,
                                      'cbu.project.depends_on':dependencies if shared is not None else ''})
         hc={k:copy.deepcopy(v) for k,v in source_host.items() if k in HOST_KEYS and v is not None}
+        if pid_target_id is not None:hc['PidMode']='container:'+pid_target_id
         hc['Mounts']=mounts;hc['AutoRemove']=False
         bindings={}
         for p in plan['ports']:
@@ -807,7 +815,10 @@ class RestoreManager:
         else:
             j['resources'].setdefault('containers',[]).append({'id':cid,'name':plan['name']})
         self.write_job(j)
-        if self.engine.inspect_container(cid).get('Image')!=image_id:
+        created=self.engine.inspect_container(cid)
+        if pid_target_id is not None and (created.get('HostConfig') or {}).get('PidMode')!='container:'+pid_target_id:
+            raise RestoreError('Created container PID namespace does not reference the restored project owner; it was not started.')
+        if created.get('Image')!=image_id:
             raise RestoreError('Created container does not reference the verified snapshot image; it was not started.')
         if not preexisting_snapshot:
             try:
