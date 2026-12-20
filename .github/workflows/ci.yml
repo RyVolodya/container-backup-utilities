@@ -15,8 +15,27 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install -r backend/requirements.txt pytest httpx impacket==0.13.1
-      - run: PYTHONPATH=backend pytest -q
+      # Impacket installs a CLI script named smbclient.py into the scripts
+      # directory. Running the pytest entry-point can load that script instead
+      # of the smbclient package shipped by smbprotocol. Use python -m pytest.
+      - name: Install backend test dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -r backend/requirements.txt pytest httpx impacket==0.13.1
+      - name: Verify SMB client package
+        run: |
+          .venv/bin/python - <<'PYCODE'
+          from importlib.metadata import distribution
+          from pathlib import Path
+          import smbclient
+          expected = Path(distribution('smbprotocol').locate_file('smbclient/__init__.py')).resolve()
+          actual = Path(smbclient.__file__).resolve()
+          print(f'SMB client: {actual}')
+          assert actual == expected, f'Wrong SMB module: {actual} (expected {expected})'
+          assert callable(smbclient.register_session)
+          PYCODE
+      - name: Run backend tests
+        run: PYTHONPATH=backend .venv/bin/python -m pytest -q
   frontend:
     runs-on: ubuntu-latest
     timeout-minutes: 15
