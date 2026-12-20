@@ -29,6 +29,7 @@ CBU runs as a single Docker container and provides a web interface with backup a
   - [Requirements](#requirements)
   - [Install from GitHub Container Registry](#install-from-github-container-registry)
   - [Build from source](#build-from-source)
+  - [Troubleshooting installation](#troubleshooting-installation)
   - [First login](#first-login)
   - [Configuration](#configuration)
   - [Updating CBU](#updating-cbu)
@@ -123,47 +124,42 @@ The classic Docker image store and containerd-backed image store are supported. 
 
 ### Install from GitHub Container Registry
 
-The recommended installation method uses the prebuilt image from GHCR. Run these commands in a **new installation directory** on the Docker host.
+**Recommended: install using only two files.** No repository clone, source build or Compose editing is necessary. The `deploy/` directory contains the ready-to-run GHCR Compose configuration and environment template.
 
-**1. Download the Compose and environment templates**
+**1. Download the two files**
+
+Run in a new installation directory on your Docker host:
 
 ```bash
 mkdir -p container-backup-utilities
 cd container-backup-utilities
 
-curl -fsSL https://raw.githubusercontent.com/RyVolodya/container-backup-utilities/main/compose.yaml -o compose.yaml
-curl -fsSL https://raw.githubusercontent.com/RyVolodya/container-backup-utilities/main/.env.example -o .env.example
-
-cp .env.example .env
+curl -fsSL https://raw.githubusercontent.com/RyVolodya/container-backup-utilities/main/deploy/compose.yaml -o compose.yaml
+(umask 077; test -f .env || curl -fsSL https://raw.githubusercontent.com/RyVolodya/container-backup-utilities/main/deploy/env.example -o .env)
 chmod 600 .env
 ```
 
-**2. Configure the administrator password and management interface**
+Alternatively, download [deploy/compose.yaml](deploy/compose.yaml) and [deploy/env.example](deploy/env.example), place both files in your installation directory and rename `env.example` to `.env`. Keep any existing `.env` when upgrading.
+
+**2. Configure your password**
 
 ```bash
 nano .env
 ```
 
-Set `CBU_ADMIN_PASSWORD` to your own strong, unique password (12–256 characters). The password is mandatory on first startup.
+Set `CBU_ADMIN_PASSWORD` to your own strong, unique password (12–256 characters). The password is required on first startup.
 
 ```dotenv
+CBU_IMAGE_TAG=latest
 CBU_ADMIN_PASSWORD=
 CBU_BIND_IP=0.0.0.0
 CBU_PORT=8090
 TZ=Europe/Kyiv
 ```
 
-Fill in the empty password before starting CBU. The example configuration binds the web interface to all IPv4 interfaces. Restrict access to a trusted management network with a firewall, or set `CBU_BIND_IP=127.0.0.1` for local-only access.
+Fill in the empty password before starting CBU. The default template binds to all IPv4 interfaces. Restrict access to a trusted management network with a firewall, or set `CBU_BIND_IP=127.0.0.1` for local-only access.
 
-**3. Configure the published Docker image**
-
-Open `compose.yaml`. Under the `cbu` service, remove the `build: .` line and replace the existing `image:` line:
-
-```yaml
-    image: ghcr.io/ryvolodya/container-backup-utilities:latest
-```
-
-Keep the remaining Compose settings unchanged.
+Select a version using `CBU_IMAGE_TAG` in `.env`; no changes to `compose.yaml` are needed.
 
 | Image tag | Channel |
 | --- | --- |
@@ -171,13 +167,15 @@ Keep the remaining Compose settings unchanged.
 | `v1.0.0` | Pinned first stable release |
 | `pre-release` | Testing channel |
 
-**4. Start CBU**
+**3. Start CBU**
 
 ```bash
 docker compose pull
-docker compose up -d --no-build
+docker compose up -d
 docker compose ps
 ```
+
+Open `http://DOCKER_SERVER_IP:8090` and log in as `admin`.
 
 To view startup logs:
 
@@ -187,22 +185,62 @@ docker compose logs -f cbu
 
 ### Build from source
 
-Clone the repository and build the application locally instead of using the published image.
+If you prefer to compile CBU locally, use a sparse Git checkout to obtain the backend, frontend and root project files. The `docs/`, `.github/`, `tests/` and screenshots directories are not needed for a production build and are excluded from the working tree.
 
 ```bash
-git clone https://github.com/RyVolodya/container-backup-utilities.git
+git clone --depth 1 --filter=blob:none --sparse https://github.com/RyVolodya/container-backup-utilities.git
 cd container-backup-utilities
+git sparse-checkout set backend frontend
 cp .env.example .env
 chmod 600 .env
 nano .env
 ```
 
-Set your administrator password and management bind address as described above. Keep the original `build: .` setting in `compose.yaml`.
+Set your administrator password and management bind address as described above. This method uses the original source-build `compose.yaml` in the repository root.
 
 ```bash
 docker compose up -d --build
 docker compose ps
 ```
+
+### Troubleshooting installation
+
+**Pull access denied for container-backup-utilities**
+
+This message means Docker is trying to pull the unqualified local image name from Docker Hub; it is not a Linux directory permission error.
+
+Check the image reference:
+
+```bash
+docker compose config --images
+```
+
+- **Source installation:** the root Compose file has a local image name and a build configuration. Do not run `docker compose pull` for that application image. Instead run `docker compose up -d --build` to build and start CBU.
+- **Prebuilt installation:** use the two-file configuration from `deploy/`. The image reference must start with `ghcr.io/ryvolodya/container-backup-utilities:`. Set `CBU_IMAGE_TAG=latest` in `.env` and run `docker compose pull` followed by `docker compose up -d`.
+
+If the correct GHCR reference is rejected, check the package visibility, selected tag and registry access. A public package does not require a Docker login.
+
+**Installation directory permissions**
+
+The installation directory must be accessible to the account running the commands. Check the directory owner and file permissions:
+
+```bash
+id
+ls -ld .
+ls -l compose.yaml .env
+```
+
+If the current account owns the installation directory and files but its permissions are incorrect, restore access for that owner only:
+
+```bash
+chmod u+rwx .
+chmod u+rw compose.yaml
+chmod 600 .env
+```
+
+If another user owns the directory, perform the installation as the intended owner or ask the system administrator to correct ownership of the installation directory and configuration files. Do not recursively change permissions on Docker volumes or restored application data, and do not use `chmod 777`. The `.env` file may contain a sensitive administrator password.
+
+Running the installation as `root` normally requires no additional folder permission changes. Directory permissions do not grant access to a container registry.
 
 ### First login
 
@@ -227,6 +265,7 @@ Then open `http://127.0.0.1:8090` in your browser. The initial password is not r
 
 | Environment variable | Example/default | Purpose |
 | --- | --- | --- |
+| `CBU_IMAGE_TAG` | `latest` | Select the GHCR image tag for the two-file deployment |
 | `CBU_ADMIN_PASSWORD` | Empty in template | Required unique admin password for first startup |
 | `CBU_BIND_IP` | `0.0.0.0` in template | Web interface bind address; Compose falls back to `127.0.0.1` if unset |
 | `CBU_PORT` | `8090` | Published web interface port |
@@ -244,7 +283,7 @@ For installations using the published image:
 
 ```bash
 docker compose pull
-docker compose up -d --no-build
+docker compose up -d
 ```
 
 For source installations:
@@ -254,7 +293,7 @@ git pull
 docker compose up -d --build
 ```
 
-If using a pinned image tag, change it to the intended new version before pulling. Keep your existing `.env`, Compose project name and data volume. Never use `docker compose down -v` as part of an upgrade. Wait for active backup or restore operations to complete.
+If using the two-file deployment with a pinned image tag, update `CBU_IMAGE_TAG` in `.env` before pulling. Keep your existing `.env`, Compose project name and data volume. Never use `docker compose down -v` as part of an upgrade. Wait for active backup or restore operations to complete.
 
 ## Backup and restore
 
