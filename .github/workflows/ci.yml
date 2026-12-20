@@ -1,0 +1,95 @@
+name: CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r backend/requirements.txt pytest httpx impacket==0.13.1
+      - run: PYTHONPATH=backend pytest -q
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CBU_BIND_IP: 127.0.0.1
+    strategy:
+      fail-fast: false
+      matrix:
+        image-store: [classic, containerd]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure Docker image store on ephemeral runner
+        env:
+          IMAGE_STORE: ${{ matrix.image-store }}
+        run: |
+          set -euo pipefail
+          sudo env IMAGE_STORE="$IMAGE_STORE" python3 - <<'PYCODE'
+          import json, os
+          from pathlib import Path
+          path = Path('/etc/docker/daemon.json')
+          config = json.loads(path.read_text()) if path.exists() else {}
+          config.setdefault('features', {})['containerd-snapshotter'] = os.environ['IMAGE_STORE'] == 'containerd'
+          path.parent.mkdir(parents=True, exist_ok=True)
+          path.write_text(json.dumps(config, indent=2) + "\n")
+          PYCODE
+          sudo systemctl restart docker
+          for attempt in $(seq 1 30); do
+            if docker info >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          docker version
+          driver_status="$(docker info --format '{{json .DriverStatus}}')"
+          echo "$driver_status"
+          if [[ "$IMAGE_STORE" == containerd ]]; then
+            grep -q 'io.containerd.snapshotter.v1' <<< "$driver_status"
+          else
+            if grep -q 'io.containerd.snapshotter.v1' <<< "$driver_status"; then
+              echo "Expected the classic image store"; exit 1
+            fi
+          fi
+      - run: cp .env.example .env
+      - run: docker compose config --quiet
+      - run: docker compose build
+      - run: CBU_ADMIN_PASSWORD='ci-only-test-password' docker compose up -d --wait --wait-timeout 90
+      - run: |
+          curl --fail http://127.0.0.1:8090/api/health
+          curl --fail -c /tmp/cbu.cookies -H 'Content-Type: application/json' -H 'X-CBU-Request: 1' -d '{"username":"admin","password":"ci-only-test-password"}' http://127.0.0.1:8090/api/auth/login
+          curl --fail -b /tmp/cbu.cookies http://127.0.0.1:8090/api/dashboard
+          curl --fail -b /tmp/cbu.cookies http://127.0.0.1:8090/api/containers
+          curl --fail -b /tmp/cbu.cookies http://127.0.0.1:8090/api/networks
+          curl --fail -b /tmp/cbu.cookies http://127.0.0.1:8090/api/volumes
+      - name: End-to-end backup and restore smoke test
+        run: bash tests/smoke_backup.sh
+      - name: End-to-end Compose project backup and restore
+        run: bash tests/smoke_project.sh
+      - name: Incremental stack restore (three individual archives)
+        run: bash tests/smoke_incremental.sh
+      - name: Scheduled backups and retention
+        run: bash tests/smoke_schedules.sh
+      - if: failure()
+        run: docker compose logs
+      - if: always()
+        run: docker compose down -v
