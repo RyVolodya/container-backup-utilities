@@ -307,16 +307,21 @@ def test_copy_existing_local_archive(tmp_path):
 def test_sftp_real_protocol_roundtrip(tmp_path):
     """In-process SSH/SFTP server; skip only if socket binding is prohibited."""
     import base64
+    import errno
     import os
     import socket
+    import time
     import paramiko
     root=tmp_path/'remote-files';root.mkdir()
+    listener=None
     try:
         listener=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
-        listener.bind(('127.0.0.1',0));listener.listen(1);listener.settimeout(10)
-    except OSError:
-        listener.close()
-        pytest.skip('Execution environment forbids TCP loopback sockets')
+        listener.bind(('127.0.0.1',0));listener.listen(3);listener.settimeout(.2)
+    except OSError as exc:
+        if listener is not None:listener.close()
+        if exc.errno in (errno.EACCES,errno.EPERM,errno.EAFNOSUPPORT,errno.EPROTONOSUPPORT):
+            pytest.skip('Execution environment forbids TCP loopback sockets')
+        raise
     hostkey=paramiko.RSAKey.generate(2048)
     userkey=paramiko.RSAKey.generate(2048)
     port=listener.getsockname()[1]
@@ -360,46 +365,84 @@ def test_sftp_real_protocol_roundtrip(tmp_path):
         def remove(self,path):
             try:self.local(path).unlink();return paramiko.SFTP_OK
             except OSError as e:return paramiko.SFTPServer.convert_errno(e.errno)
+    stop=threading.Event()
     def serve():
-        transport=None
         try:
             for _ in range(3):
-                conn,_=listener.accept();transport=paramiko.Transport(conn);transport.add_server_key(hostkey)
-                transport.set_subsystem_handler('sftp',paramiko.SFTPServer,Files)
-                transport.start_server(server=Auth())
-                while transport.is_active():threading.Event().wait(.05)
-                transport.close()
-        except Exception as e:errors.append(e)
-        finally:
-            if transport:transport.close()
-            listener.close()
+                deadline=time.monotonic()+30
+                while not stop.is_set():
+                    try:
+                        conn,_=listener.accept()
+                        break
+                    except socket.timeout:
+                        if time.monotonic()>=deadline:raise TimeoutError('SFTP fixture did not receive the next connection.')
+                else:return
+                with conn:
+                    transport=paramiko.Transport(conn)
+                    try:
+                        transport.add_server_key(hostkey)
+                        transport.set_subsystem_handler('sftp',paramiko.SFTPServer,Files)
+                        # Discovery intentionally closes immediately after key exchange.
+                        # Synchronous start_server() can raise EOFError if the client
+                        # disconnects before its polling loop observes negotiation
+                        # completion. That must not shut down the listening socket
+                        # needed by the password and private-key sessions.
+                        negotiated=threading.Event()
+                        transport.start_server(event=negotiated,server=Auth())
+                        deadline=time.monotonic()+20
+                        while not negotiated.wait(.1):
+                            if stop.is_set():return
+                            if time.monotonic()>=deadline:raise TimeoutError('SFTP fixture handshake timed out.')
+                        deadline=time.monotonic()+120
+                        while transport.is_active():
+                            if stop.wait(.05):return
+                            if time.monotonic()>=deadline:raise TimeoutError('SFTP fixture session did not close.')
+                        # Clients may close the TCP socket immediately after a
+                        # successful exchange (EOF/reset is normal). The client
+                        # assertions below still require successful fingerprint
+                        # discovery, both auth methods, and actual SFTP file I/O.
+                        exc=transport.get_exception()
+                        if exc is not None and not isinstance(exc,(EOFError,ConnectionResetError,ConnectionAbortedError)):
+                            raise exc
+                    finally:transport.close()
+        except Exception as exc:
+            if not stop.is_set():errors.append(exc)
+        finally:listener.close()
     thread=threading.Thread(target=serve,daemon=True);thread.start()
-    fp='SHA256:'+base64.b64encode(hashlib.sha256(hostkey.asbytes()).digest()).decode().rstrip('=')
-    candidate=discover_sftp_host_key('127.0.0.1',port)
-    assert candidate=={'host':'127.0.0.1','port':port,'fingerprint':fp,'algorithm':'ssh-rsa'}
-    assert auth_attempts==[], 'host key discovery must never authenticate'
-    c=validated({'kind':'sftp','name':'SFTP','host':'127.0.0.1','port':port,'username':'backup','password':'fixture-password','fingerprint':fp,'folder':'/','sftp_auth':'password'})
-    assert c['private_key']=='' and c['sftp_auth']=='password'
-    def roundtrip(config):
-        repo=SFTPRepository(config)
-        try:
-            p=tmp_path/'fixture';p.write_bytes(b'archive contents')
-            obj='cbu-'+'a'*32+'.cbu'
-            assert not repo.exists(obj)
-            repo.put_file(obj,p,lambda n:None)
-            assert obj in repo.list()
-            with repo.open_read(obj) as f:assert f.read()==p.read_bytes()
-            repo.remove(obj)
-            assert not repo.exists(obj)
-        finally:repo.close()
-    roundtrip(c)
-    assert auth_attempts==['password']
-    pem=io.StringIO();userkey.write_private_key(pem,password='key-passphrase')
-    key_config=validated(c|{'sftp_auth':'key','private_key':pem.getvalue(),'passphrase':'key-passphrase'})
-    assert not key_config['password']
-    roundtrip(key_config)
-    thread.join(5)
-    assert not errors and auth_attempts==['password','key']
+    try:
+        fp='SHA256:'+base64.b64encode(hashlib.sha256(hostkey.asbytes()).digest()).decode().rstrip('=')
+        candidate=discover_sftp_host_key('127.0.0.1',port)
+        assert candidate=={'host':'127.0.0.1','port':port,'fingerprint':fp,'algorithm':'ssh-rsa'}
+        assert auth_attempts==[], 'host key discovery must never authenticate'
+        c=validated({'kind':'sftp','name':'SFTP','host':'127.0.0.1','port':port,'username':'backup','password':'fixture-password','fingerprint':fp,'folder':'/','sftp_auth':'password'})
+        assert c['private_key']=='' and c['sftp_auth']=='password'
+        def roundtrip(config):
+            repo=SFTPRepository(config)
+            try:
+                p=tmp_path/'fixture';p.write_bytes(b'archive contents')
+                obj='cbu-'+'a'*32+'.cbu'
+                assert not repo.exists(obj)
+                repo.put_file(obj,p,lambda n:None)
+                assert obj in repo.list()
+                with repo.open_read(obj) as f:assert f.read()==p.read_bytes()
+                repo.remove(obj)
+                assert not repo.exists(obj)
+            finally:repo.close()
+        roundtrip(c)
+        assert auth_attempts==['password']
+        pem=io.StringIO();userkey.write_private_key(pem,password='key-passphrase')
+        key_config=validated(c|{'sftp_auth':'key','private_key':pem.getvalue(),'passphrase':'key-passphrase'})
+        assert not key_config['password']
+        roundtrip(key_config)
+        thread.join(10)
+        assert not thread.is_alive(), 'SFTP fixture did not finish all three connections'
+        assert not errors, repr(errors)
+        assert auth_attempts==['password','key']
+    finally:
+        stop.set()
+        listener.close()
+        thread.join(5)
+        assert not thread.is_alive(), 'SFTP fixture thread did not terminate'
 
 
 def test_nfs_file_operations_and_unmount_guard(tmp_path,monkeypatch):
