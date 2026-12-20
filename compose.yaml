@@ -1,7 +1,7 @@
 services:
   cbu:
     build: .
-    image: container-backup-utilities:1.0.1
+    image: container-backup-utilities:1.0.2
     container_name: container-backup-utilities
     restart: unless-stopped
     stop_grace_period: 2m

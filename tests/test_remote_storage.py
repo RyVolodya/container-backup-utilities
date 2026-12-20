@@ -531,3 +531,32 @@ def test_sftp_explicit_auth_methods_and_legacy_profiles():
 def test_host_key_discovery_validation():
     with pytest.raises(RemoteError,match='server DNS name'):discover_sftp_host_key('https://example.com',22)
     with pytest.raises(RemoteError,match='Invalid SFTP port'):discover_sftp_host_key('nas',0)
+
+
+def test_remote_history_deletion_preserves_archives_and_retry(tmp_path):
+    m,b,r,repo,sid=setup(tmp_path)
+    j=backup(b,'container',m.metadata(sid))
+    with pytest.raises(RemoteError,match='Wait'):m.delete_copy_history(j['id'],True)
+    repo.fail=True;m.tick()
+    with pytest.raises(RemoteError,match='Confirm'):m.delete_copy_history(j['id'],False)
+    m.delete_copy_history(j['id'],True)
+    assert not m.listing()['uploads']
+    assert b.download(j['id'])[0].is_file()
+    repo.fail=False;m.queue_upload(j['id'],sid)
+    assert m.listing()['uploads'][0]['remote_status']=='pending'
+    m.tick()
+    m.delete_copy_history(j['id'],True)
+    assert not m.listing()['uploads'] and m.list_archives(sid)['items']
+    assert b._read(j['id'])['remote_status']=='completed'
+    run=m.queue_import(sid,j['id'])
+    with pytest.raises(RemoteError,match='Wait'):m.delete_import_history(run['id'],True)
+    m.tick()
+    imported=m.listing()['imports'][0]
+    assert imported['status']=='completed'
+    with pytest.raises(RemoteError,match='Confirm'):m.delete_import_history(run['id'],False)
+    m.delete_import_history(run['id'],True)
+    assert not m.listing()['imports']
+    restarted=RemoteManager(b,r,m.import_guard,tmp_path,connector=m.connector);restarted.initialize(False)
+    assert not restarted.listing()['imports'] and not restarted.listing()['uploads']
+    assert r.list()['imports'][0]['id']==imported['import_id']
+    assert m.list_archives(sid)['items'][0]['id']==j['id']

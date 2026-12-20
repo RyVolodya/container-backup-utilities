@@ -1,3 +1,4 @@
+import {HistoryDelete} from './HistoryDelete';
 import {StorageSelect} from './Storage';
 import {useEffect,useState,type FormEvent} from 'react';
 import {api,ApiError} from './api';
@@ -11,7 +12,7 @@ type Run={id:string;schedule_id:string;kind:Kind;target:string;trigger:'schedule
 type Telegram={enabled:boolean;chat_id:string;token_configured:boolean};
 type TelegramDraft={enabled:boolean;chat_id:string;token:string;clear_token:boolean};
 type Storage={total:number;free:number;disk_used:number;archive_bytes:number;scheduled_count:number;manual_count:number;low_space:boolean};
-type Data={items:Schedule[];runs:Run[];telegram:Telegram;storage:Storage};
+type Data={items:Schedule[];runs:Run[];last_runs?:Record<string,Run>;telegram:Telegram;storage:Storage};
 type Targets={containers:{name:string;state:string}[];projects:{name:string;members:number}[]};
 const weekdays=['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'];
 const defaultDraft=():Draft=>({kind:'container',target:'',frequency:'daily',time:'03:00',weekday:0,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC',keep:7,enabled:true,confirmed:false});
@@ -33,7 +34,7 @@ export function Schedules({onExpired}:{onExpired:()=>void}){
   async function save(e:FormEvent){e.preventDefault();if(!draft||!draft.confirmed)return;await act(async()=>{await api(editing?'/schedules/'+editing+'/update':'/schedules',draft);setDraft(null);setEditing(null);},'Schedule saved.');}
   async function runAction(s:Schedule,action:'run'|'delete'|'enable'){setPending(null);await act(async()=>{if(action==='run')await api('/schedules/'+s.id+'/run',{confirmed:true});else if(action==='delete')await api('/schedules/'+s.id+'/delete',{});else await api('/schedules/'+s.id+'/update',{...s,enabled:!s.enabled,confirmed:true});},action==='run'?'Backup queued.':action==='delete'?'Schedule deleted. Existing backups retained.':s.enabled?'Schedule paused.':'Schedule enabled.');}
   async function saveTelegram(e:FormEvent){e.preventDefault();if(!tg)return;await act(async()=>{const result=await api<Telegram>('/schedules/telegram/settings',tg);setTg({enabled:result.enabled,chat_id:result.chat_id,token:'',clear_token:false});},'Telegram settings saved.');}
-  const last=(id:string)=>data?.runs.find(r=>r.schedule_id===id);
+  const last=(id:string)=>data?.last_runs?.[id]??data?.runs.find(r=>r.schedule_id===id);
   const history=(data?.runs??[]).filter(r=>(filter==='all'||r.schedule_id===filter)&&(historyStatus==='all'||r.status===historyStatus));
   const historyTargets=Array.from(new Map((data?.runs??[]).map(r=>[r.schedule_id,r.target+' ('+r.kind+')'])).entries());
   const storage=data?.storage;
@@ -66,7 +67,7 @@ export function Schedules({onExpired}:{onExpired:()=>void}){
     </section>}
     <section className="panel"><div className="section-heading"><h2>Scheduled backup history</h2><span className="muted">Latest 200 runs</span></div>
       <div className="toolbar"><select aria-label="Schedule filter" value={filter} onChange={e=>setFilter(e.target.value)}><option value="all">All targets</option>{historyTargets.map(([id,t])=><option key={id} value={id}>{t}</option>)}</select><select aria-label="Status filter" value={historyStatus} onChange={e=>setHistoryStatus(e.target.value)}><option value="all">All states</option>{['waiting','running','completed','failed','skipped'].map(s=><option key={s}>{s}</option>)}</select></div>
-      {!history.length?<div className="empty">No matching scheduled runs.</div>:<div className="table-wrap"><table><thead><tr><th>Target</th><th>Due / trigger</th><th>Status</th><th>Archive</th><th>Telegram</th><th>Result</th></tr></thead><tbody>{history.map(r=><tr key={r.id}><td><strong>{r.target}</strong><small className="muted block">{r.kind}</small></td><td>{time(r.due_at)}<small className="muted block">{r.trigger==='on_demand'?'Run now':'Scheduled'}</small></td><td><Status status={r.status}/>{r.finished_at&&<small className="muted block">{time(r.finished_at)}</small>}</td><td>{r.archive_deleted?'Expired':formatSize(r.size)}{r.backup_id&&<small className="muted block">{r.backup_id.slice(0,12)}</small>}</td><td><Status status={r.notification}/></td><td>{r.error?<span className="schedule-error">{r.error}</span>:r.retention_deleted>0?('Retention removed '+r.retention_deleted+' older backup(s)'):'—'}</td></tr>)}</tbody></table></div>}
+      {!history.length?<div className="empty">No matching scheduled runs.</div>:<div className="table-wrap"><table><thead><tr><th>Target</th><th>Due / trigger</th><th>Status</th><th>Archive</th><th>Telegram</th><th>Result</th><th>Action</th></tr></thead><tbody>{history.map(r=><tr key={r.id}><td><strong>{r.target}</strong><small className="muted block">{r.kind}</small></td><td>{time(r.due_at)}<small className="muted block">{r.trigger==='on_demand'?'Run now':'Scheduled'}</small></td><td><Status status={r.status}/>{r.finished_at&&<small className="muted block">{time(r.finished_at)}</small>}</td><td>{r.archive_deleted?'Expired':formatSize(r.size)}{r.backup_id&&<small className="muted block">{r.backup_id.slice(0,12)}</small>}</td><td><Status status={r.notification}/></td><td>{r.error?<span className="schedule-error">{r.error}</span>:r.retention_deleted>0?('Retention removed '+r.retention_deleted+' older backup(s)') :'—'}</td><td>{['completed','failed','skipped'].includes(r.status)&&<HistoryDelete disabled={busy||['pending','sending'].includes(r.notification)} onDelete={()=>act(()=>api('/schedules/history/'+r.id+'/delete',{confirmed:true}),'History entry deleted. Backup archive retained.')}/>}</td></tr>)}</tbody></table></div>}
     </section>
     {tg&&<section className="panel"><div className="section-heading"><h2>Telegram notifications</h2><Status status={data?.telegram.enabled?'enabled':'disabled'}/></div><p className="muted">Send scheduled backup success, failure and missed-run notifications to your bot chat.</p><form className="backup-form" onSubmit={saveTelegram}><div className="schedule-fields">
       <label>Bot token<input type="password" autoComplete="new-password" value={tg.token} maxLength={128} placeholder={data?.telegram.token_configured?'Saved — enter to replace':'123456789:bot-token'} onChange={e=>setTg({...tg,token:e.target.value,clear_token:false})}/></label>

@@ -242,6 +242,12 @@ def test_project_api_import_and_restore(project,tmp_path,monkeypatch):
         assert start.status_code==202,start.text
         restore.worker.join(10)
         assert restore.list()['jobs'][0]['status']=='completed'
+        jid=start.json()['id']
+        deleted=client.post('/api/restores/jobs/'+jid+'/delete',json={'confirmed':True},headers={'X-CBU-Request':'1'})
+        assert deleted.status_code==200,deleted.text
+        assert not client.get('/api/restores').json()['jobs']
+        assert client.get('/api/restores').json()['imports'][0]['id']==iid
+        assert all(c['State'].get('Running') for key,c in engine.instances.items() if key!='existing')
 
 
 def test_project_mount_order_only_does_not_fail(project,monkeypatch,tmp_path):

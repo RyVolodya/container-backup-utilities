@@ -104,14 +104,37 @@ class RemoteManager:
                 raise RemoteError('This archive already has a remote storage destination.')
             if j.get('remote_status')=='completed':raise RemoteError('Archive was already copied. Browse the remote repository.')
             metadata['remote_keep']=j.get('remote_keep',0)
+            metadata['remote_history_hidden']=False
             j.update(metadata);self.backups._write(j)
         self.wake.set();return self.backups.public(j)
 
     def listing(self):
         with self.lock:imports=copy.deepcopy(self.state['imports'][-200:][::-1])
         with self.backups.lock:
-            uploads=[self.backups.public(j) for j in self.backups._all() if j.get('remote_storage_id')]
+            uploads=[self.backups.public(j) for j in self.backups._all() if j.get('remote_storage_id') and not j.get('remote_history_hidden')]
         return {'profiles':self.profiles(),'uploads':sorted(uploads,key=lambda j:j['created_at'],reverse=True)[:200],'imports':imports}
+
+    def delete_copy_history(self,jid,confirmed):
+        if not confirmed:raise RemoteError('Confirm deletion of the remote copy history entry.')
+        with self.backups.lock:
+            j=self.backups._read(jid)
+            if not j.get('remote_storage_id'):raise RemoteError('Remote copy not found.')
+            if j['status'] not in ('completed','failed') or j.get('remote_status') not in ('completed','failed'):
+                raise RemoteError('Wait for the remote copy to finish.')
+            # Retain verified copy metadata for retention, integrity and retry policy.
+            j['remote_history_hidden']=True
+            self.backups._write(j)
+        return {'status':'ok'}
+
+    def delete_import_history(self,rid,confirmed):
+        if not confirmed:raise RemoteError('Confirm deletion of the remote import history entry.')
+        with self.lock:
+            run=next((r for r in self.state['imports'] if r['id']==rid),None)
+            if run is None:raise RemoteError('Remote import not found.')
+            if run['status'] not in ('completed','failed'):raise RemoteError('Wait for the remote import to finish.')
+            self.state['imports'].remove(run)
+            self.save()
+        return {'status':'ok'}
 
     def list_archives(self,sid):
         with self.connector(self.get(sid)) as repo:return catalog(repo)

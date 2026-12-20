@@ -162,3 +162,33 @@ def test_validation_and_pause(tmp_path):
     assert not m.listing()['runs']
     with pytest.raises(BackupError):m.run_now(s['id'],False)
     m.delete(s['id']);assert not m.listing()['items']
+
+
+def test_delete_scheduled_history_retains_archive_and_retention(tmp_path):
+    m,b,e,clock,_=setup(tmp_path)
+    s=m.create(options(enabled=False))
+    queued=m.run_now(s['id'],True)
+    with pytest.raises(BackupError,match='Wait'):m.delete_history(queued['id'],True)
+    m.tick();first=wait(b);m.tick()
+    rid=m.listing()['runs'][0]['id']
+    with pytest.raises(BackupError,match='Confirm'):m.delete_history(rid,False)
+    m.delete_history(rid,True)
+    assert not m.listing()['runs']
+    assert m.listing()['last_runs'][s['id']]['id']==rid
+    assert b.download(first['id'])[0].is_file()
+    assert m.listing()['storage']['scheduled_count']==1
+    restarted=ScheduleManager(e,b,m.restores,m.operations,m.import_guard,tmp_path,clock=clock)
+    restarted.initialize(False)
+    assert not restarted.listing()['runs']
+    second=run_now(restarted,b,s['id'])
+    assert {j['id'] for j in b.list()['items']}=={second['id']}
+    assert len(restarted.listing()['runs'])==1
+
+
+def test_history_pending_notification_protected(tmp_path):
+    m,b,e,clock,_=setup(tmp_path)
+    s=m.create(options(enabled=False))
+    r=m.run_now(s['id'],True)
+    m.state['runs'][0].update(status='completed',notification='pending')
+    m.save()
+    with pytest.raises(BackupError,match='notification'):m.delete_history(r['id'],True)

@@ -384,6 +384,14 @@ def create_app(engine=None, store=None, static_dir=None, backups=None, restores=
     def storage_copy(jid:str,payload:CopyRequest):
         with operations:return remotes.queue_upload(jid,payload.storage_id)
 
+    @app.post('/api/storage/history/copies/{jid}/delete',dependencies=[Depends(require_user),Depends(csrf)])
+    def storage_copy_history_delete(jid:str,payload:ConfirmRequest):
+        return remotes.delete_copy_history(jid,payload.confirmed)
+
+    @app.post('/api/storage/history/imports/{rid}/delete',dependencies=[Depends(require_user),Depends(csrf)])
+    def storage_import_history_delete(rid:str,payload:ConfirmRequest):
+        return remotes.delete_import_history(rid,payload.confirmed)
+
     @app.get('/api/schedules', dependencies=[Depends(require_user)])
     def schedule_list():return schedules.listing()
 
@@ -404,6 +412,10 @@ def create_app(engine=None, store=None, static_dir=None, backups=None, restores=
     @app.post('/api/schedules/{sid}/run', status_code=202, dependencies=[Depends(require_user),Depends(csrf)])
     def schedule_run(sid:str,payload:ConfirmRequest):return schedules.run_now(sid,payload.confirmed)
 
+    @app.post('/api/schedules/history/{rid}/delete',dependencies=[Depends(require_user),Depends(csrf)])
+    def schedule_history_delete(rid:str,payload:ConfirmRequest):
+        return schedules.delete_history(rid,payload.confirmed)
+
     @app.post('/api/schedules/telegram/settings', dependencies=[Depends(require_user),Depends(csrf)])
     def telegram_config(payload:TelegramRequest):return schedules.configure_telegram(payload.model_dump())
 
@@ -413,6 +425,10 @@ def create_app(engine=None, store=None, static_dir=None, backups=None, restores=
     @app.get('/api/restores', dependencies=[Depends(require_user)])
     def restore_list():
         return restores.list()
+
+    @app.post('/api/restores/jobs/{jid}/delete',dependencies=[Depends(require_user),Depends(csrf)])
+    def restore_history_delete(jid:str,payload:ConfirmRequest):
+        return restores.delete_history(jid,payload.confirmed)
 
     @app.post('/api/restores/imports', status_code=201, dependencies=[Depends(require_user), Depends(csrf)])
     async def restore_upload(request: Request, filename: str = 'backup.cbu'):

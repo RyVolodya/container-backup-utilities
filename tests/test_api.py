@@ -39,7 +39,7 @@ def test_requires_auth(context):
     c,_,_=context
     for endpoint in ['dashboard','containers','containers/abc','networks','networks/net','volumes','volumes/db','auth/me']:
         assert c.get('/api/'+endpoint).status_code==401
-    assert c.get('/api/health').json()['version']=='1.0.1'
+    assert c.get('/api/health').json()['version']=='1.0.2'
 
 def test_auth_and_logout(context):
     c,_,_=context
@@ -185,3 +185,16 @@ def test_sftp_host_key_and_password_profile(context,monkeypatch):
     assert response.status_code==200,response.text
     assert response.json()['sftp_auth']=='key' and not response.json()['password_configured']
     assert response.json()['private_key_configured']
+
+
+def test_history_delete_endpoints_require_auth_csrf_and_confirmation(context):
+    c,_,_=context
+    jid='a'*32
+    paths=['/api/restores/jobs/'+jid+'/delete','/api/schedules/history/'+jid+'/delete',
+           '/api/storage/history/copies/'+jid+'/delete','/api/storage/history/imports/'+jid+'/delete']
+    for path in paths:assert c.post(path,json={'confirmed':True},headers=HEADERS).status_code==401
+    assert sign_in(c).status_code==200
+    for path in paths:
+        assert c.post(path,json={'confirmed':True}).status_code==403
+        res=c.post(path,json={'confirmed':False},headers=HEADERS)
+        assert res.status_code==409 and 'Confirm' in res.json()['detail']

@@ -84,23 +84,19 @@ View Docker volumes, their drivers, mountpoints, attached containers and associa
 
 ### Backups
 
-Create consistent or live container backups, monitor progress, review warnings and download or delete completed backup archives.
+Choose **Single container (.cbu)** or **Project / Docker Compose (.cbp)** to create a backup. Container backups offer consistent or live mode; projects use coordinated consistent mode. Review shared resources, progress, warnings and download or delete archive records in one history.
 
 ### Restore
 
-Import a container archive, review the proposed configuration, resolve conflicts, select whether to start the restored container and track restore progress.
-
-### Projects
-
-Discover deployed Docker Compose stacks, create coordinated project backups and restore all project members with their shared resources.
+Import either archive type from a file or a local backup, review the automatically selected container or project configuration, resolve conflicts and track all restore operations in a single history. Filter by archive type. Delete finished restore history entries without deleting the restored containers, networks or volumes.
 
 ### Schedules
 
-Create daily or weekly backups for containers and projects, configure retention and notification options, run a schedule immediately and review its history.
+Create daily or weekly backups for containers and projects, configure retention and notification options, run a schedule immediately and review or delete finished run history entries without removing the backup archives.
 
 ### Storage
 
-Monitor local backup storage and configure SFTP, SMB, NFS or S3 repositories. Test connections, review remote transfer progress, copy completed backups, browse remote archives and import them for restore.
+Monitor local backup storage and configure SFTP, SMB, NFS or S3 repositories. Test connections, review remote transfer progress, copy completed backups, browse remote archives and import them for restore. Remove completed or failed remote copy/import history independently of the archives.
 
 ### Settings
 
@@ -147,7 +143,7 @@ This removes the local build directive and selects the published Docker image. N
 | Image tag | Channel |
 | --- | --- |
 | `latest` | Latest published stable release (recommended) |
-| `v1.0.0` | Pinned first stable release |
+| `v1.0.2` | Pinned stable release |
 | `pre-release` | Testing channel |
 
 To pin a version or use the testing channel, replace `latest` in the command above with the desired tag.
@@ -334,13 +330,20 @@ Existing unrelated containers and volumes are not overwritten. The target image 
 
 ### Docker Compose project migration
 
-Use **Projects** for applications consisting of multiple containers, such as a web application, database and supporting services.
+In **Backups**, choose **Project / Docker Compose (.cbp)** for applications consisting of multiple containers. In **Restore**, select or import a .cbp archive to configure all project members.
 
-- **Project backup:** select the deployed stack, review its members and shared resources, confirm coordinated downtime and create a `.cbp` archive.
-- **Project restore:** import the project archive on the destination, review the proposed stack name, shared networks and volumes, individual service settings and dependency order. Resolve conflicts and restore.
+- **Project backup (Backups):** select the deployed stack, review its members and shared resources, confirm coordinated downtime and create a `.cbp` archive.
+- **Project restore (Restore):** import the project archive on the destination, review the proposed stack name, shared networks and volumes, individual service settings and dependency order. Resolve conflicts and restore.
 - **Incremental restore:** individual archives from the same source stack can join the matching CBU-restored stack, retaining previously mapped shared networks and volumes where compatible.
 
+**Shared PID namespaces (since v1.0.1):** complete project backups support services using `pid: "service:collector"` or `container:<id/name>` to join a private PID namespace owned by another member of the same project (for example Simple NetFlow Server). CBU stops users before the owner, sends SIGCONT to a running owner before graceful shutdown (in case a service has suspended it), and restarts the owner before users. On restore the saved reference is mapped to the newly created owner container ID, even when names change. A running user requires a running owner. External live PID users, missing/ambiguous targets, self-references, chained PID sharing, host PID targets, and dependency cycles are blocked. Network/IPC sharing, legacy links and VolumesFrom remain unsupported. Use a full Project backup, not separate container archives, for this configuration.
+
 CBU migrates the deployed runtime configuration, not the original Compose source tree. Keep the original Compose YAML, build context, unmounted environment files and external resources separately. Restored containers preserve Compose identity labels and may appear in Portainer as an external stack; CBU does not create a Portainer-managed stack or reconstruct its original YAML.
+
+### History cleanup
+
+- **Backup history:** the Delete action explicitly removes the local backup archive and its record (remote copies are unchanged). Running backups, active downloads/transfers and unresolved recoveries are protected.
+- **Restore, scheduled backup, remote copy and remote import histories:** use Delete history and confirm. This removes the entry from the visible history, without deleting restored Docker resources, archive files, verified imports or schedules. Internal restore provenance and backup/retention records are retained where necessary. Active operations and pending scheduled notifications cannot be removed.
 
 ### Scheduled backups
 
@@ -388,7 +391,7 @@ Mount the export before starting or recreating CBU. Configure folder `nas` in th
 - Connect another CBU installation to the same repository, browse verified archives and select **Import for restore**.
 - Complete the import and restore using the normal container or project workflow.
 
-Local staging space is still required; remote-only streaming is not supported in v1.0.0. A failed transfer retains the local archive. S3-compatible custom endpoints require HTTPS and certificate verification. CBU uses shared storage repositories rather than direct centralized management between CBU servers.
+Local staging space is still required; remote-only streaming is not supported in v1.0.2. A failed transfer retains the local archive. S3-compatible custom endpoints require HTTPS and certificate verification. CBU uses shared storage repositories rather than direct centralized management between CBU servers.
 
 ## Security and limitations
 
@@ -417,9 +420,9 @@ Test recovery before depending on a backup in production. Keep verified off-host
 
 ## GitHub Actions and Docker packages
 
-- [CI](https://github.com/RyVolodya/container-backup-utilities/actions/workflows/ci.yml) runs backend tests, frontend builds and Docker end-to-end smoke tests for container backups/restores, Compose projects, incremental stack recovery and scheduled backups on both classic and containerd image stores.
+- [CI](https://github.com/RyVolodya/container-backup-utilities/actions/workflows/ci.yml) runs backend tests, frontend builds and Docker end-to-end smoke tests for container backups/restores, Compose projects (including shared PID namespaces), incremental stack recovery and scheduled backups on both classic and containerd image stores.
 - [Releases](https://github.com/RyVolodya/container-backup-utilities/releases) contain stable and pre-release versions.
-- [Docker packages](https://github.com/RyVolodya/container-backup-utilities/pkgs/container/container-backup-utilities) are published to GHCR by the release workflow for Linux AMD64 and ARM64. Stable releases receive their version tag and `latest`; pre-releases receive their version tag and `pre-release`.
+- [Docker packages](https://github.com/RyVolodya/container-backup-utilities/pkgs/container/container-backup-utilities) are published to GHCR by the release workflow after CI succeeds for Linux AMD64 and ARM64. Stable releases receive their version tag and `latest`; pre-releases receive their version tag and `pre-release`.
 - See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ## License

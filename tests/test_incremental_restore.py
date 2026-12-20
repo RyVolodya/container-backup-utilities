@@ -131,3 +131,31 @@ def test_recreated_source_network_is_blocked(target):
     iid=add(r,e,'db',network_id='different-source-id')
     with pytest.raises(RestoreError,match='Source resource identity changed'):
         r.plan(iid)
+
+
+def test_deleted_restore_history_preserves_stack_identity(target):
+    r,e=target
+    first=restore(r,e,add(r,e,'agent'))
+    with pytest.raises(RestoreError,match='Confirm'):r.delete_history(first['id'],False)
+    r.delete_history(first['id'],True)
+    assert not r.list()['jobs']
+    assert stacks.completed(r,first['id'])
+    assert first['container_id'] in e.instances
+    assert len(r.list()['imports'])==1
+    # Must still join the original stack, after a CBU restart.
+    restarted=RestoreManager(e,e.root,'self');restarted.initialize()
+    assert not restarted.list()['jobs']
+    iid=add(restarted,e,'db')
+    p=restarted.plan(iid)
+    assert p['join_stack'] and not p['errors']
+    assert p['networks'][0]['reuse'] and p['mounts'][0]['reuse']
+    restore(restarted,e,iid,p)
+
+
+@pytest.mark.parametrize('status,helper',[('running',None),('queued',None),('failed',{'id':'temporary-helper'})])
+def test_restore_history_protects_active_and_cleanup(target,status,helper):
+    r,e=target
+    j={'id':'a'*32,'status':status,'helper':helper,'created_at':'2026-01-01T00:00:00Z'}
+    r.write_job(j)
+    with pytest.raises(RestoreError,match='Finish'):r.delete_history(j['id'],True)
+    assert len(r.list()['jobs'])==1

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.2 — Unified Backup and Restore
+
+- Move Compose project backup and restore into Backups and Restore; remove the separate Projects tab. Automatically recognize .cbu and .cbp imports, display their type and filter unified histories.
+- Add confirmed deletion of finished restore, scheduled-run, remote copy and remote import history entries while retaining archives, Docker resources and internal provenance/retention metadata. Preserve existing explicit local archive deletion and active-operation safeguards.
+- Use recognizable container, network and backup navigation icons. Keep existing PID namespace migration, remote storage and CI behavior.
+
 ## 1.0.1 — Project PID namespace support
 
 - Support complete backups/restores of project containers sharing a private PID namespace, including Simple NetFlow Server collector, backend and spool guard.

@@ -188,8 +188,23 @@ class RestoreManager:
 
     def list(self):
         imports=[read_json(p) for p in self.imports.glob('*/import.json')]
-        jobs=[self.public(read_json(p)) for p in self.jobs.glob('*.json')]
+        jobs=[self.public(j) for p in self.jobs.glob('*.json') if not (j:=read_json(p)).get('history_hidden')]
         return {'imports':sorted(imports,key=lambda x:x['created_at'],reverse=True),'jobs':sorted(jobs,key=lambda x:x['created_at'],reverse=True)}
+
+    def delete_history(self,jid,confirmed):
+        """Remove a finished operation from history, not its provenance or resources."""
+        if not confirmed:raise RestoreError('Confirm deletion of the restore history entry.')
+        if not JOB_ID.fullmatch(jid):raise RestoreError('Restore operation not found.')
+        with self.lock:
+            path=self.jobs/(jid+'.json')
+            if not path.is_file():raise RestoreError('Restore operation not found.')
+            job=read_json(path)
+            if self.active() or job['status'] not in ('completed','failed') or job.get('helper'):
+                raise RestoreError('Finish the restore or helper cleanup before deleting its history.')
+            # Retain the original status and job identity for stack provenance:
+            # incremental restores use it to verify existing resources.
+            self.write_job({**job,'history_hidden':True})
+            return {'status':'ok'}
 
     def delete_import(self,iid):
         with self.lock:
@@ -275,7 +290,7 @@ class RestoreManager:
     def plan(self,iid,options=None,probe=True,root=None,group=None,pid_target_index=None):
         root=root or self.import_path(iid)
         if read_json(root/'manifest.json').get('format')!='CBU':
-            raise RestoreError('Use Projects to restore a project archive.')
+            raise RestoreError('Select Project / Docker Compose in Restore to restore a project archive.')
         mf=read_json(root/'manifest.json');src=read_json(root/'container.json')
         image=read_json(root/'image-snapshot.json')
         host=src['HostConfig']
@@ -302,7 +317,7 @@ class RestoreManager:
             stack_plan.update(name=group['stack_name'],group=group['restore_group'])
         elif source_stack:
             stack_plan=stacks.choose_stack(self,identity,options,warnings,errors)
-            warnings.append('Only this container is restored. For independently captured shared data, the first restored volume wins; use Projects for coordinated backups and shared bind mounts.')
+            warnings.append('Only this container is restored. For independently captured shared data, the first restored volume wins; use the Project / Docker Compose option in Backups for coordinated backups and shared bind mounts.')
         stack_name=stack_plan['name']
         stack_group=stack_plan['group']
         joining=stack_plan['joining']

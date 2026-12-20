@@ -186,6 +186,18 @@ class ScheduleManager:
             del self.state['schedules'][sid];self.save()
             return {'status':'ok'}
 
+    def delete_history(self,rid,confirmed):
+        if not confirmed:raise BackupError('Confirm deletion of the scheduled run history entry.')
+        with self.lock:
+            run=next((r for r in self.state['runs'] if r['id']==rid),None)
+            if run is None:raise BackupError('Scheduled run not found.')
+            if run['status'] not in TERMINAL or run.get('notification') in ('pending','sending'):
+                raise BackupError('Wait for the scheduled backup and notification to finish.')
+            # Keep the scheduler journal for retention and last-run information.
+            run['history_hidden']=True
+            self.save()
+            return {'status':'ok'}
+
     def public_schedule(self,item):
         return {k:v for k,v in item.items() if k!='retention_pending'}
 
@@ -217,8 +229,11 @@ class ScheduleManager:
             storage=shutil.disk_usage(self.backups.root)
             complete=[j for j in jobs if j['status']=='completed']
             scheduled=[j for j in complete if j.get('schedule_id')]
+            runs=self.state['runs']
+            last_runs={r['schedule_id']:r for r in runs if r['schedule_id'] in self.state['schedules']}
             return {'items':[self.public_schedule(s) for s in self.state['schedules'].values()],
-                    'runs':copy.deepcopy(self.state['runs'][-200:][::-1]),
+                    'runs':copy.deepcopy([r for r in runs if not r.get('history_hidden')][-200:][::-1]),
+                    'last_runs':copy.deepcopy(last_runs),
                     'telegram':self.telegram(),
                     'storage':{'total':storage.total,'free':storage.free,'disk_used':storage.used,
                                'archive_bytes':sum(j.get('size') or 0 for j in complete),
