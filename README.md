@@ -1,6 +1,10 @@
-# Container Backup Utilities (CBU)
+<p align="center">
+  <img src="frontend/src/logo.svg" alt="Container Backup Utilities logo" width="112" />
+</p>
 
-**Backup. Restore. Migrate.**
+<h1 align="center">Container Backup Utilities (CBU)</h1>
+
+<p align="center"><strong>Backup. Restore. Migrate.</strong></p>
 
 [![Latest release](https://img.shields.io/github/v/release/RyVolodya/container-backup-utilities?label=stable%20release&color=brightgreen)](https://github.com/RyVolodya/container-backup-utilities/releases/latest)
 [![CI](https://github.com/RyVolodya/container-backup-utilities/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/RyVolodya/container-backup-utilities/actions/workflows/ci.yml)
@@ -20,6 +24,7 @@ CBU runs as a single Docker container and provides a web interface with backup a
 
 - [Features](#features)
 - [Screenshots](#screenshots)
+- [Web interface](#web-interface)
 - [Installation](#installation)
   - [Requirements](#requirements)
   - [Install from GitHub Container Registry](#install-from-github-container-registry)
@@ -62,67 +67,47 @@ Overview of the local Docker Engine, including container states and counts for i
 
 [![Dashboard — dark theme](screenshots/dashboard.png)](screenshots/dashboard.png)
 
-[![Dashboard — light theme](screenshots/dashboard-light.png)](screenshots/dashboard-light.png)
+## Web interface
 
 ### Containers
 
 Browse running and stopped containers. Review their images, status, stack membership, networks, ports and persistent storage, and start a backup from the container details.
 
-[![Containers](screenshots/containers.png)](screenshots/containers.png)
-
 ### Networks
 
 Inspect Docker networks, drivers, IPv4/IPv6 subnets, IPAM configuration and connected containers.
-
-[![Networks](screenshots/networks.png)](screenshots/networks.png)
 
 ### Volumes
 
 View Docker volumes, their drivers, mountpoints, attached containers and associated stacks.
 
-[![Volumes](screenshots/volumes.png)](screenshots/volumes.png)
-
 ### Backups
 
 Create consistent or live container backups, monitor progress, review warnings and download or delete completed backup archives.
-
-[![Backups](screenshots/backups.png)](screenshots/backups.png)
 
 ### Restore
 
 Import a container archive, review the proposed configuration, resolve conflicts, select whether to start the restored container and track restore progress.
 
-[![Restore](screenshots/restore.png)](screenshots/restore.png)
-
 ### Projects
 
 Discover deployed Docker Compose stacks, create coordinated project backups and restore all project members with their shared resources.
-
-[![Projects](screenshots/projects.png)](screenshots/projects.png)
 
 ### Schedules
 
 Create daily or weekly backups for containers and projects, configure retention and notification options, run a schedule immediately and review its history.
 
-[![Schedules](screenshots/schedules.png)](screenshots/schedules.png)
-
 ### Storage
 
 Monitor local backup storage and configure SFTP, SMB, NFS or S3 repositories. Test connections, review remote transfer progress, copy completed backups, browse remote archives and import them for restore.
-
-[![Storage](screenshots/storage.png)](screenshots/storage.png)
 
 ### Settings
 
 Manage the administrator account, change the password and configure the interface theme.
 
-[![Settings](screenshots/settings.png)](screenshots/settings.png)
-
 ### About
 
 View the application version, technology information and project details.
-
-[![About](screenshots/about.png)](screenshots/about.png)
 
 ## Installation
 
