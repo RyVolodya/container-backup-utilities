@@ -1,18 +1,23 @@
 services:
   cbu:
     build: .
-    image: container-backup-utilities:0.1.0
+    image: container-backup-utilities:1.0.0
     container_name: container-backup-utilities
     restart: unless-stopped
+    stop_grace_period: 2m
     ports:
       - "${CBU_BIND_IP:-127.0.0.1}:${CBU_PORT:-8090}:8090"
     environment:
       CBU_ADMIN_PASSWORD: "${CBU_ADMIN_PASSWORD:-}"
+      CBU_RESTORED_BINDS_DIR: /restored-binds
+      CBU_SELF_CONTAINER: "${CBU_SELF_CONTAINER:-container-backup-utilities}"
       CBU_SECURE_COOKIE: "${CBU_SECURE_COOKIE:-false}"
       TZ: "${TZ:-Europe/Kyiv}"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - cbu_data:/data
+      - "${CBU_REMOTE_MOUNTS_DIR:-/var/lib/container-backup-utilities/remote-storage}:/remote-storage"
+      - "${CBU_RESTORED_BIND_HOST_DIR:-/var/lib/container-backup-utilities/restored-binds}:/restored-binds"
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m

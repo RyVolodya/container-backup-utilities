@@ -1,4 +1,5 @@
 import os
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -7,10 +8,20 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
+from typing import Literal
 
 from . import __version__
 from .auth import AuthStore, SESSION_SECONDS
+from .backup import BackupManager, BackupError
+from .restore import RestoreManager
+from .restore_archive import RestoreError
+from .storage import ensure_space, GuardedWriter, StorageFull
+from . import projects, project_restore
+from .schedules import ScheduleManager
+from .remotes import RemoteManager
+from .remote_storage import discover_sftp_host_key
 from .docker_api import (DockerEngine, DockerError, DockerNotFound, container_summary,
                          container_detail, network_summary, volume_summary)
 
@@ -27,16 +38,157 @@ class PasswordChange(BaseModel):
     new: str = Field(min_length=12, max_length=256)
 
 
-def create_app(engine=None, store=None, static_dir=None):
+class BackupRequest(BaseModel):
+    container_id: str = Field(min_length=1, max_length=128)
+    mode: Literal["consistent", "live"] = "consistent"
+    confirmed: bool = False
+    remote_storage_id: str | None = Field(default=None,max_length=32)
+
+
+class RestorePort(BaseModel):
+    key: str
+    index: int
+    host_ip: str = Field(max_length=128)
+    host_port: str = Field(max_length=16)
+
+
+class RestoreNetwork(BaseModel):
+    source: str
+    name: str = Field(min_length=1,max_length=128)
+    ipv4: str = Field(default='',max_length=128)
+    ipv6: str = Field(default='',max_length=128)
+    parent: str = Field(default='',max_length=128)
+
+
+class RestoreMount(BaseModel):
+    key: str
+    target: str = Field(max_length=4096)
+
+
+class RestoreRequest(BaseModel):
+    target_image: str | None = Field(default=None,max_length=384)
+    stack_name: str | None = Field(default=None,max_length=128)
+    allow_unverified_stack: bool = False
+    name: str = Field(min_length=1,max_length=128)
+    ports: list[RestorePort] = Field(max_length=2000)
+    networks: list[RestoreNetwork] = Field(max_length=200)
+    mounts: list[RestoreMount] = Field(max_length=1000)
+    start: bool = True
+    confirmed: bool = False
+
+
+class ProjectBackupRequest(BaseModel):
+    name: str = Field(min_length=1,max_length=128)
+    confirmed: bool = False
+    remote_storage_id: str | None = Field(default=None,max_length=32)
+
+
+class ProjectMemberRequest(RestoreRequest):
+    index: int = Field(ge=0,lt=64)
+
+
+class ProjectRestoreRequest(BaseModel):
+    name: str = Field(min_length=1,max_length=128)
+    members: list[ProjectMemberRequest] = Field(min_length=1,max_length=64)
+    confirmed: bool = False
+
+
+class ScheduleRequest(BaseModel):
+    remote_storage_id: str | None = Field(default=None,max_length=32)
+    kind: Literal['container','project']
+    target: str = Field(min_length=1,max_length=128)
+    frequency: Literal['daily','weekly'] = 'daily'
+    time: str = Field(min_length=5,max_length=5)
+    weekday: int = Field(default=0,ge=0,le=6)
+    timezone: str = Field(min_length=1,max_length=100)
+    keep: int = Field(default=7,ge=0,le=365)
+    enabled: bool = True
+    confirmed: bool = False
+
+
+class ConfirmRequest(BaseModel):
+    confirmed: bool = False
+
+
+class TelegramRequest(BaseModel):
+    enabled: bool = False
+    token: str = Field(default='',max_length=128)
+    chat_id: str = Field(default='',max_length=64)
+    clear_token: bool = False
+
+
+class RemoteStorageRequest(BaseModel):
+    name: str = Field(min_length=1,max_length=80)
+    kind: Literal['sftp','smb','nfs','s3']
+    host: str = Field(default='',max_length=253)
+    port: int = Field(default=0,ge=0,le=65535)
+    username: str = Field(default='',max_length=1024)
+    password: str = Field(default='',max_length=16384)
+    private_key: str = Field(default='',max_length=16384)
+    passphrase: str = Field(default='',max_length=16384)
+    fingerprint: str = Field(default='',max_length=128)
+    sftp_auth: Literal['password','key'] | None = None
+    folder: str = Field(default='',max_length=1024)
+    share: str = Field(default='',max_length=255)
+    encrypt: bool = True
+    require_signing: bool = True
+    smb_dialect: Literal["auto","2.1","3.0","3.0.2","3.1.1"] = "auto"
+    endpoint: str = Field(default='',max_length=1024)
+    bucket: str = Field(default='',max_length=63)
+    region: str = Field(default='us-east-1',max_length=64)
+    access_key: str = Field(default='',max_length=16384)
+    secret_key: str = Field(default='',max_length=16384)
+    session_token: str = Field(default='',max_length=16384)
+    path_style: bool = True
+    clear_secrets: bool = False
+
+
+class SFTPHostKeyRequest(BaseModel):
+    host: str = Field(min_length=1,max_length=253)
+    port: int = Field(default=22,ge=1,le=65535)
+
+
+class CopyRequest(BaseModel):
+    storage_id: str = Field(min_length=32,max_length=32)
+
+
+class LeasedFileResponse(FileResponse):
+    """Keep archives pinned for the entire file response, including range requests."""
+    def __init__(self,*args,release,**kwargs):
+        super().__init__(*args,**kwargs)
+        self.release=release
+
+    async def __call__(self,scope,receive,send):
+        try:await super().__call__(scope,receive,send)
+        finally:self.release()
+
+
+def create_app(engine=None, store=None, static_dir=None, backups=None, restores=None):
     engine = engine or DockerEngine()
     store = store or AuthStore(Path(os.getenv('CBU_DATA_DIR', '/data')) / 'cbu.sqlite3')
+    backups = backups or BackupManager(engine, store.filename.parent / 'backups')
+    restores = restores or RestoreManager(engine, store.filename.parent, backups.self_reference)
+    operations = threading.RLock()
+    import_guard = threading.Lock()
+    remotes = RemoteManager(backups,restores,import_guard,store.filename.parent)
+    schedules = ScheduleManager(engine,backups,restores,operations,import_guard,store.filename.parent,remotes=remotes)
     secure_cookie = os.getenv('CBU_SECURE_COOKIE', 'false').lower() == 'true'
     static = Path(static_dir or os.getenv('CBU_STATIC_DIR', '/app/static'))
 
     @asynccontextmanager
     async def lifespan(app):
         store.init()
-        yield
+        backups.initialize()
+        restores.initialize()
+        remotes.initialize()
+        schedules.initialize()
+        try:
+            yield
+        finally:
+            schedules.close()
+            remotes.close()
+            backups.close()
+            restores.close()
 
     app = FastAPI(title='Container Backup Utilities', version=__version__, lifespan=lifespan,
                   docs_url=None, redoc_url=None, openapi_url=None)
@@ -55,6 +207,15 @@ def create_app(engine=None, store=None, static_dir=None):
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
         return JSONResponse({"detail": "Invalid request fields or length."}, status_code=422)
+
+    @app.exception_handler(RestoreError)
+    @app.exception_handler(StorageFull)
+    async def restore_error(request, exc):
+        return JSONResponse({"detail":str(exc)},status_code=409)
+
+    @app.exception_handler(BackupError)
+    async def backup_error(request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=409)
 
     @app.exception_handler(DockerError)
     async def docker_error(request, exc):
@@ -121,7 +282,7 @@ def create_app(engine=None, store=None, static_dir=None):
                 'counts': {'containers': len(containers), 'running': states.get('running', 0), 'stopped': states.get('exited', 0)+states.get('created', 0)+states.get('dead', 0),
                            'images': len(images), 'networks': len(networks), 'volumes': len(volumes)}, 'states': states,
                 'recent': [container_summary(c) for c in sorted(containers, key=lambda x: x.get('Created', 0), reverse=True)[:8]],
-                'warnings': warnings}
+                'warnings': warnings, 'backups': backups.list()}
 
     @app.get('/api/containers', dependencies=[Depends(require_user)])
     def containers():
@@ -149,6 +310,196 @@ def create_app(engine=None, store=None, static_dir=None):
     @app.get('/api/volumes/{resource}', dependencies=[Depends(require_user)])
     def inspect_volume(resource: str):
         return volume_summary(engine.inspect_volume(resource), engine.containers())
+
+    @app.get('/api/backups', dependencies=[Depends(require_user)])
+    def backups_list():
+        return backups.list()
+
+    @app.get('/api/backups/preflight/{resource}', dependencies=[Depends(require_user)])
+    def backup_preflight(resource: str):
+        return backups.preflight(resource)
+
+    @app.post('/api/backups', status_code=202, dependencies=[Depends(require_user), Depends(csrf)])
+    def backup_create(payload: BackupRequest):
+        with operations:
+            if restores.active():
+                raise BackupError("Wait for the restore operation to finish.")
+            metadata=remotes.metadata(payload.remote_storage_id)
+            return backups.start(payload.container_id, payload.mode, payload.confirmed, **({'schedule':metadata} if metadata else {}))
+
+    @app.get('/api/backups/{jid}/download', dependencies=[Depends(require_user)])
+    def backup_download(jid: str):
+        path, filename = backups.claim_download(jid)
+        return LeasedFileResponse(path, filename=filename, media_type='application/octet-stream',
+                                  headers={'Cache-Control':'no-store'},release=lambda:backups.release_download(jid))
+
+    @app.post('/api/backups/{jid}/delete', dependencies=[Depends(require_user), Depends(csrf)])
+    def backup_delete(jid: str):
+        if not import_guard.acquire(blocking=False):raise BackupError('Wait for the archive import to finish.')
+        try:backups.delete(jid)
+        finally:import_guard.release()
+        return {'status':'ok'}
+
+    @app.post('/api/backups/{jid}/recover', dependencies=[Depends(require_user), Depends(csrf)])
+    def backup_recover(jid: str):
+        with operations:
+            if restores.active():
+                raise BackupError("Wait for the restore operation to finish.")
+            return backups.retry_recovery(jid)
+
+    @app.get('/api/storage',dependencies=[Depends(require_user)])
+    def storage_list():return remotes.listing()
+
+    @app.post('/api/storage',status_code=201,dependencies=[Depends(require_user),Depends(csrf)])
+    def storage_create(payload:RemoteStorageRequest):return remotes.create(payload.model_dump())
+
+    @app.post('/api/storage/sftp/host-key',dependencies=[Depends(require_user),Depends(csrf)])
+    def storage_sftp_host_key(payload:SFTPHostKeyRequest):
+        return discover_sftp_host_key(payload.host,payload.port)
+
+    @app.post('/api/storage/{sid}/update',dependencies=[Depends(require_user),Depends(csrf)])
+    def storage_update(sid:str,payload:RemoteStorageRequest):return remotes.update(sid,payload.model_dump())
+
+    @app.post('/api/storage/{sid}/delete',dependencies=[Depends(require_user),Depends(csrf)])
+    def storage_delete(sid:str):
+        with operations,schedules.lock:
+            if any(s.get('remote_storage_id')==sid for s in schedules.state['schedules'].values()):
+                raise BackupError('Remove schedules using this storage profile first.')
+            return remotes.delete(sid)
+
+    @app.post('/api/storage/{sid}/test',dependencies=[Depends(require_user),Depends(csrf)])
+    def storage_test(sid:str):return remotes.test(sid)
+
+    @app.get('/api/storage/{sid}/archives',dependencies=[Depends(require_user)])
+    def storage_archives(sid:str):return remotes.list_archives(sid)
+
+    @app.post('/api/storage/{sid}/archives/{aid}/import',status_code=202,dependencies=[Depends(require_user),Depends(csrf)])
+    def storage_import(sid:str,aid:str):
+        with operations:return remotes.queue_import(sid,aid)
+
+    @app.post('/api/storage/{sid}/archives/{aid}/delete',dependencies=[Depends(require_user),Depends(csrf)])
+    def storage_archive_delete(sid:str,aid:str,payload:ConfirmRequest):return remotes.delete_archive(sid,aid,payload.confirmed)
+
+    @app.post('/api/backups/{jid}/remote-copy',status_code=202,dependencies=[Depends(require_user),Depends(csrf)])
+    def storage_copy(jid:str,payload:CopyRequest):
+        with operations:return remotes.queue_upload(jid,payload.storage_id)
+
+    @app.get('/api/schedules', dependencies=[Depends(require_user)])
+    def schedule_list():return schedules.listing()
+
+    @app.get('/api/schedules/targets', dependencies=[Depends(require_user)])
+    def schedule_targets():return schedules.targets()
+
+    @app.post('/api/schedules', status_code=201, dependencies=[Depends(require_user),Depends(csrf)])
+    def schedule_create(payload:ScheduleRequest):
+        with operations:return schedules.create(payload.model_dump())
+
+    @app.post('/api/schedules/{sid}/update', dependencies=[Depends(require_user),Depends(csrf)])
+    def schedule_update(sid:str,payload:ScheduleRequest):
+        with operations:return schedules.update(sid,payload.model_dump())
+
+    @app.post('/api/schedules/{sid}/delete', dependencies=[Depends(require_user),Depends(csrf)])
+    def schedule_delete(sid:str):return schedules.delete(sid)
+
+    @app.post('/api/schedules/{sid}/run', status_code=202, dependencies=[Depends(require_user),Depends(csrf)])
+    def schedule_run(sid:str,payload:ConfirmRequest):return schedules.run_now(sid,payload.confirmed)
+
+    @app.post('/api/schedules/telegram/settings', dependencies=[Depends(require_user),Depends(csrf)])
+    def telegram_config(payload:TelegramRequest):return schedules.configure_telegram(payload.model_dump())
+
+    @app.post('/api/schedules/telegram/test', dependencies=[Depends(require_user),Depends(csrf)])
+    def telegram_test():return schedules.test_telegram()
+
+    @app.get('/api/restores', dependencies=[Depends(require_user)])
+    def restore_list():
+        return restores.list()
+
+    @app.post('/api/restores/imports', status_code=201, dependencies=[Depends(require_user), Depends(csrf)])
+    async def restore_upload(request: Request, filename: str = 'backup.cbu'):
+        if request.headers.get('content-type','').split(';')[0] != 'application/octet-stream':
+            raise HTTPException(415,'Upload a .cbu or .cbp archive as application/octet-stream.')
+        if not filename.lower().endswith(('.cbu','.cbp')):
+            raise HTTPException(400,'Choose a .cbu container or .cbp project backup file.')
+        if not import_guard.acquire(blocking=False):
+            raise RestoreError('Another archive is being imported.')
+        tmp=restores.upload_path()
+        try:
+            size=0
+            with os.fdopen(os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as f:
+                writer=GuardedWriter(f,restores.root)
+                async for chunk in request.stream():
+                    if chunk:
+                        writer.write(chunk);size+=len(chunk)
+            if not size:
+                raise RestoreError('The uploaded file is empty.')
+            return await run_in_threadpool(restores.ingest,tmp,filename)
+        finally:
+            tmp.unlink(missing_ok=True)
+            import_guard.release()
+
+    @app.post('/api/restores/imports/from-backup/{jid}',status_code=201,dependencies=[Depends(require_user),Depends(csrf)])
+    def restore_local_import(jid:str):
+        if not import_guard.acquire(blocking=False):
+            raise RestoreError('Another archive is being imported.')
+        try:
+            path,name=backups.download(jid)
+            return restores.ingest(path,name)
+        finally:import_guard.release()
+
+    def plan_view(plan):
+        return {k:v for k,v in plan.items() if k!='network_definitions'}
+
+    @app.get('/api/restores/imports/{iid}/plan',dependencies=[Depends(require_user)])
+    def restore_plan(iid:str):
+        with restores.lock:
+            return plan_view(restores.plan(iid))
+
+    @app.post('/api/restores/imports/{iid}/check',dependencies=[Depends(require_user),Depends(csrf)])
+    def restore_check(iid:str,payload:RestoreRequest):
+        with restores.lock:
+            return plan_view(restores.plan(iid,payload.model_dump()))
+
+    @app.post('/api/restores/imports/{iid}/start',status_code=202,dependencies=[Depends(require_user),Depends(csrf)])
+    def restore_start(iid:str,payload:RestoreRequest):
+        with operations:
+            if any(j['status'] in ('queued','running') or j.get('recovery_needed') for j in backups.list()['items']):
+                raise RestoreError('Wait for backup or source recovery to complete.')
+            return restores.start(iid,payload.model_dump(),payload.confirmed)
+
+    @app.post('/api/restores/imports/{iid}/delete',dependencies=[Depends(require_user),Depends(csrf)])
+    def restore_delete(iid:str):
+        restores.delete_import(iid)
+        return {'status':'ok'}
+
+    @app.get('/api/projects',dependencies=[Depends(require_user)])
+    def projects_list():
+        return projects.inventory(engine)
+
+    @app.get('/api/projects/preflight',dependencies=[Depends(require_user)])
+    def project_backup_plan(name:str):
+        return projects.backup_plan(backups,name)[0]
+
+    @app.post('/api/projects/backups',status_code=202,dependencies=[Depends(require_user),Depends(csrf)])
+    def project_backup_create(payload:ProjectBackupRequest):
+        with operations:
+            if restores.active():raise BackupError('Wait for the restore operation to finish.')
+            metadata=remotes.metadata(payload.remote_storage_id)
+            return projects.start_backup(backups,payload.name,payload.confirmed, **({'schedule':metadata} if metadata else {}))
+
+    @app.get('/api/projects/imports/{iid}/plan',dependencies=[Depends(require_user)])
+    def project_restore_plan(iid:str):
+        with restores.lock:return project_restore.public_plan(project_restore.plan_project(restores,iid))
+
+    @app.post('/api/projects/imports/{iid}/check',dependencies=[Depends(require_user),Depends(csrf)])
+    def project_restore_check(iid:str,payload:ProjectRestoreRequest):
+        with restores.lock:return project_restore.public_plan(project_restore.plan_project(restores,iid,payload.model_dump()))
+
+    @app.post('/api/projects/imports/{iid}/start',status_code=202,dependencies=[Depends(require_user),Depends(csrf)])
+    def project_restore_start(iid:str,payload:ProjectRestoreRequest):
+        with operations:
+            if any(j['status'] in ('queued','running') or j.get('recovery_needed') for j in backups.list()['items']):
+                raise RestoreError('Wait for backup or source recovery to complete.')
+            return project_restore.start_project(restores,iid,payload.model_dump(),payload.confirmed)
 
     if (static / 'assets').is_dir():
         app.mount('/assets', StaticFiles(directory=static / 'assets'), name='assets')

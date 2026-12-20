@@ -1,9 +1,9 @@
-"""Read-only subset of the Docker Engine HTTP API over a Unix socket."""
+"""Docker Engine HTTP API over a local Unix socket."""
 import http.client
 import json
 import os
 import socket
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 
 class DockerError(Exception):
@@ -15,8 +15,8 @@ class DockerNotFound(DockerError):
 
 
 class UnixConnection(http.client.HTTPConnection):
-    def __init__(self, path):
-        super().__init__('localhost', timeout=10)
+    def __init__(self, path, timeout=10):
+        super().__init__('localhost', timeout=timeout)
         self.path = path
 
     def connect(self):
@@ -79,6 +79,104 @@ class DockerEngine:
     def images(self):
         return self.get('/images/json')
 
+    def _versioned(self, endpoint):
+        version = self.version().get('ApiVersion', '')
+        if not version or len(version.split('.')) != 2 or not all(p.isdigit() for p in version.split('.')):
+            raise DockerError('Docker Engine returned an invalid API version.')
+        return f'/v{version}{endpoint}'
+
+    def request(self, method, endpoint, body=None, timeout=60, output=None):
+        url = self._versioned(endpoint)
+        conn = UnixConnection(self.path, timeout=timeout)
+        try:
+            headers = {'Accept': 'application/json'}
+            if body is not None:
+                body = json.dumps(body).encode()
+                headers['Content-Type'] = 'application/json'
+            conn.request(method, url, body=body, headers=headers)
+            response = conn.getresponse()
+            if response.status == 404:
+                raise DockerNotFound('Docker resource no longer exists.')
+            if response.status not in (200, 201, 204, 304):
+                # Never surface arbitrary daemon bodies: they can contain secrets.
+                raise DockerError(f'Docker Engine {method} {endpoint.split("?")[0]} returned HTTP {response.status}.')
+            if output is not None:
+                total = 0
+                while chunk := response.read(1024 * 1024):
+                    output.write(chunk)
+                    total += len(chunk)
+                if not total or (response.length is not None and response.length > 0):
+                    raise DockerError('Docker Engine returned an empty or incomplete image archive.')
+                return total
+            data = response.read()
+            return json.loads(data) if data else None
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            raise DockerError('Docker Engine operation failed or timed out.') from exc
+        finally:
+            conn.close()
+
+    def stop_container(self, cid):
+        return self.request('POST', '/containers/' + quote(cid, safe='') + '/stop?t=90', timeout=120)
+
+    def start_container(self, cid):
+        return self.request('POST', '/containers/' + quote(cid, safe='') + '/start', timeout=120)
+
+    def commit_container(self, cid, tag, pause):
+        repo, version = tag.rsplit(':', 1)
+        query = urlencode({'container': cid, 'repo': repo, 'tag': version, 'pause': str(pause).lower()})
+        return self.request('POST', '/commit?' + query, body={}, timeout=3600)['Id']
+
+    def save_image(self, tag, output):
+        return self.request('GET', '/images/get?' + urlencode({'names': tag}), timeout=3600, output=output)
+
+    def inspect_image(self, resource):
+        return self.get('/images/' + quote(resource, safe='') + '/json')
+
+    def tag_image(self, image_id, target):
+        repo,tag=target.rsplit(':',1)
+        return self.request('POST','/images/'+quote(image_id,safe='')+'/tag?'+urlencode({'repo':repo,'tag':tag}),timeout=120)
+
+    def remove_image(self, tag):
+        return self.request('DELETE', '/images/' + quote(tag, safe='') + '?noprune=1', timeout=120)
+
+    def create_helper(self, name, config):
+        return self.request('POST', '/containers/create?' + urlencode({'name': name}), body=config, timeout=120)['Id']
+
+    def wait_container(self, cid):
+        return self.request('POST', '/containers/' + quote(cid, safe='') + '/wait?condition=not-running', timeout=3600)
+
+    def remove_helper(self, cid):
+        return self.request('DELETE', '/containers/' + quote(cid, safe='') + '?force=1', timeout=120)
+
+    def create_volume(self, config):
+        return self.request('POST','/volumes/create',body=config,timeout=120)
+
+    def create_network(self, config):
+        return self.request('POST','/networks/create',body=config,timeout=120)
+
+    def create_container(self, name, config):
+        return self.create_helper(name,config)
+
+    def load_image(self, path):
+        conn=UnixConnection(self.path,timeout=3600)
+        try:
+            with open(path,'rb') as data:
+                conn.request('POST',self._versioned('/images/load?quiet=1'),body=data,
+                             headers={'Content-Type':'application/x-tar','Content-Length':str(os.stat(path).st_size)})
+                response=conn.getresponse()
+                if response.status != 200:
+                    raise DockerError(f'Docker image load failed (HTTP {response.status}).')
+                for line in response:
+                    if not line.strip():
+                        continue
+                    event=json.loads(line)
+                    if event.get('error') or event.get('errorDetail'):
+                        raise DockerError('Docker rejected the saved image. Check daemon logs.')
+        except (OSError,http.client.HTTPException,ValueError) as exc:
+            raise DockerError('Image import failed or timed out.') from exc
+        finally:
+            conn.close()
+
 
 def container_summary(c):
     labels = c.get('Labels') or {}
@@ -87,7 +185,7 @@ def container_summary(c):
         'id': c['Id'], 'name': (c.get('Names') or [c['Id'][:12]])[0].lstrip('/'),
         'image': c.get('Image', ''), 'state': c.get('State', 'unknown'),
         'status': c.get('Status', ''), 'created': c.get('Created'),
-        'stack': labels.get('com.docker.compose.project'),
+        'stack': labels.get('com.docker.compose.project') or labels.get('cbu.project.name'),
         'ports': c.get('Ports') or [],
         'networks': [{'name': name, 'ipv4': n.get('IPAddress', ''),
                       'ipv6': n.get('GlobalIPv6Address', '')} for name, n in networks.items()],
@@ -100,7 +198,7 @@ def network_summary(n):
             'scope': n.get('Scope'), 'ipv6': n.get('EnableIPv6', False),
             'internal': n.get('Internal', False), 'attachable': n.get('Attachable', False),
             'ipam': (n.get('IPAM') or {}).get('Config') or [], 'created': n.get('Created'),
-            'stack': (n.get('Labels') or {}).get('com.docker.compose.project')}
+            'stack': (n.get('Labels') or {}).get('com.docker.compose.project') or (n.get('Labels') or {}).get('cbu.project.name')}
 
 
 def volume_summary(v, containers):
@@ -109,7 +207,7 @@ def volume_summary(v, containers):
                     for m in c.get('Mounts') or [])]
     return {'name': v['Name'], 'driver': v.get('Driver'), 'scope': v.get('Scope'),
             'mountpoint': v.get('Mountpoint'), 'created': v.get('CreatedAt'),
-            'stack': (v.get('Labels') or {}).get('com.docker.compose.project'), 'containers': users}
+            'stack': (v.get('Labels') or {}).get('com.docker.compose.project') or (v.get('Labels') or {}).get('cbu.project.name'), 'containers': users}
 
 
 def container_detail(c):
@@ -123,7 +221,7 @@ def container_detail(c):
         'started': state.get('StartedAt'), 'finished': state.get('FinishedAt'),
         'exit_code': state.get('ExitCode'), 'restart_count': c.get('RestartCount'),
         'health': (state.get('Health') or {}).get('Status'),
-        'stack': labels.get('com.docker.compose.project'), 'service': labels.get('com.docker.compose.service'),
+        'stack': labels.get('com.docker.compose.project') or labels.get('cbu.project.name'), 'service': labels.get('com.docker.compose.service') or labels.get('cbu.project.service'),
         'env_names': sorted({x.split('=', 1)[0] for x in config.get('Env') or []}),
         'label_names': sorted(labels), 'user': config.get('User'), 'hostname': config.get('Hostname'),
         'working_dir': config.get('WorkingDir'), 'entrypoint_configured': bool(config.get('Entrypoint')),
