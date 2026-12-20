@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Isolated CI Docker host only, with CBU started and logged in.
+set -euo pipefail
+base=http://127.0.0.1:8090/api
+cookie=/tmp/cbu.cookies
+name=cbu-ci-schedule
+sid=''
+cleanup() {
+  if [[ -n "$sid" ]]; then
+    curl -fsS -b "$cookie" -H 'X-CBU-Request: 1' -H 'Content-Type: application/json' -d '{}' "$base/schedules/$sid/delete" >/dev/null 2>&1 || true
+  fi
+  docker rm -f "$name" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+get() { curl -fsS -b "$cookie" "$base/$1"; }
+post() { curl -fsS -b "$cookie" -H 'X-CBU-Request: 1' -H 'Content-Type: application/json' -d "$2" "$base/$1"; }
+
+docker run -d --name "$name" alpine:3.20 sh -c 'echo scheduled-data >/data.txt; exec sleep 600'
+cid=$(docker inspect --format '{{.Id}}' "$name")
+get schedules/targets | jq -e --arg n "$name" '.containers[] | select(.name==$n)'
+manual=$(post "backups" "$(jq -nc --arg id "$cid" '{container_id:$id,mode:"consistent",confirmed:true}')" | jq -er '.id')
+for i in $(seq 1 120); do
+  job=$(get backups | jq -c --arg id "$manual" '.items[] | select(.id==$id)')
+  [[ $(jq -r '.status' <<< "$job") != failed ]] || { echo "$job"; exit 1; }
+  if [[ $(jq -r '.status' <<< "$job") == completed ]]; then break; fi
+  sleep 3
+done
+jq -e '.status=="completed"' <<< "$job"
+sid=$(post schedules "$(jq -nc --arg n "$name" '{kind:"container",target:$n,frequency:"daily",time:"03:00",timezone:"UTC",keep:1,enabled:false,confirmed:true}')" | jq -er '.id')
+
+run_now() {
+  local rid r status
+  rid=$(post "schedules/$sid/run" '{"confirmed":true}' | jq -er '.id')
+  for i in $(seq 1 120); do
+    r=$(get schedules | jq -c --arg id "$rid" '.runs[] | select(.id==$id)')
+    status=$(jq -r '.status' <<< "$r")
+    if [[ "$status" == completed ]]; then jq -er '.backup_id' <<< "$r"; return; fi
+    if [[ "$status" == failed || "$status" == skipped ]]; then echo "$r" >&2; return 1; fi
+    sleep 3
+  done
+  echo 'Scheduled backup timed out' >&2; return 1
+}
+first=$(run_now)
+second=$(run_now)
+test "$first" != "$second"
+# Cleanup may be deferred briefly; wait until retention has removed only the older scheduled archive.
+for i in $(seq 1 20); do
+  jobs=$(get backups)
+  if jq -e --arg first "$first" --arg second "$second" --arg manual "$manual" --arg sid "$sid" '
+    any(.items[]; .id==$manual and .status=="completed") and
+    any(.items[]; .id==$second and .schedule_id==$sid and .status=="completed") and
+    (any(.items[]; .id==$first)|not)' <<< "$jobs"; then break; fi
+  sleep 3
+done
+jq -e --arg first "$first" --arg second "$second" --arg manual "$manual" '
+  any(.items[]; .id==$manual) and any(.items[]; .id==$second) and (any(.items[]; .id==$first)|not)' <<< "$jobs"
+get schedules | jq -e --arg first "$first" 'any(.runs[]; .backup_id==$first and .archive_deleted==true)'
+[[ $(docker inspect --format '{{.State.Running}}' "$name") == true ]]
+[[ $(docker exec "$name" cat /data.txt) == scheduled-data ]]
+post "schedules/$sid/delete" '{}' >/dev/null
+sid=''
+post "backups/$manual/delete" '{}' >/dev/null
+post "backups/$second/delete" '{}' >/dev/null
