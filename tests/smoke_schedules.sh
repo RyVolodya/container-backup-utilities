@@ -15,7 +15,16 @@ trap cleanup EXIT
 get() { curl -fsS -b "$cookie" "$base/$1"; }
 post() { curl -fsS -b "$cookie" -H 'X-CBU-Request: 1' -H 'Content-Type: application/json' -d "$2" "$base/$1"; }
 
-docker run -d --name "$name" alpine:3.20 sh -c 'echo scheduled-data >/data.txt; exec sleep 600'
+# PID 1 must explicitly handle SIGTERM. A bare sleep as PID 1 can ignore
+# Docker's stop signal and be killed with exit code 137, correctly causing
+# a consistent backup to fail. Use the same graceful fixture as other smoke tests.
+docker run -d --name "$name" alpine:3.20 sh -c 'trap "exit 0" TERM; echo scheduled-data >/data.txt; while :; do sleep 1 & wait $!; done'
+# Wait until the fixture has written its data (the TERM handler is installed first).
+for attempt in $(seq 1 30); do
+  if docker exec "$name" grep -qx scheduled-data /data.txt 2>/dev/null; then break; fi
+  sleep 1
+done
+docker exec "$name" grep -qx scheduled-data /data.txt
 cid=$(docker inspect --format '{{.Id}}' "$name")
 get schedules/targets | jq -e --arg n "$name" '.containers[] | select(.name==$n)'
 manual=$(post "backups" "$(jq -nc --arg id "$cid" '{container_id:$id,mode:"consistent",confirmed:true}')" | jq -er '.id')
