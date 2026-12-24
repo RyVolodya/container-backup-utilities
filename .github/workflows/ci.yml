@@ -92,7 +92,10 @@ jobs:
               echo "Expected the classic image store"; exit 1
             fi
           fi
-      - run: mkdir -p "$CBU_PROJECTS_HOST_DIR" "$CBU_RESTORED_PROJECTS_HOST_DIR"
+      - name: Prepare project directories
+        run: |
+          mkdir -p "$CBU_PROJECTS_HOST_DIR"
+          sudo install -d -o root -g root -m 0700 "$CBU_RESTORED_PROJECTS_HOST_DIR"
       - run: cp .env.example .env
       - run: docker compose config --quiet
       - run: docker compose build
