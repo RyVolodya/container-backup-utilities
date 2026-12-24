@@ -54,6 +54,9 @@ jobs:
     timeout-minutes: 35
     env:
       CBU_BIND_IP: 127.0.0.1
+      CBU_ARCHIVE_PASSWORD: ci-only-archive-password-123456
+      CBU_PROJECTS_HOST_DIR: /tmp/cbu-ci-project-sources
+      CBU_RESTORED_PROJECTS_HOST_DIR: /tmp/cbu-ci-restored-sources
     strategy:
       fail-fast: false
       matrix:
@@ -89,6 +92,7 @@ jobs:
               echo "Expected the classic image store"; exit 1
             fi
           fi
+      - run: mkdir -p "$CBU_PROJECTS_HOST_DIR" "$CBU_RESTORED_PROJECTS_HOST_DIR"
       - run: cp .env.example .env
       - run: docker compose config --quiet
       - run: docker compose build
