@@ -1,8 +1,9 @@
 import os
+import logging
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit,unquote
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
@@ -15,7 +16,7 @@ from typing import Literal
 from . import __version__
 from .auth import AuthStore, SESSION_SECONDS
 from .backup import BackupManager, BackupError
-from .restore import RestoreManager
+from .restore import RestoreManager, public_restore_plan
 from .restore_archive import RestoreError
 from .storage import ensure_space, GuardedWriter, StorageFull
 from . import projects, project_restore
@@ -26,6 +27,7 @@ from .docker_api import (DockerEngine, DockerError, DockerNotFound, container_su
                          container_detail, network_summary, volume_summary, container_dashboard_states)
 
 COOKIE = 'cbu_session'
+LOG=logging.getLogger(__name__)
 
 
 class Login(BaseModel):
@@ -42,6 +44,7 @@ class BackupRequest(BaseModel):
     container_id: str = Field(min_length=1, max_length=128)
     mode: Literal["consistent", "live"] = "consistent"
     confirmed: bool = False
+    archive_password: str = Field(default='',max_length=256)
     remote_storage_id: str | None = Field(default=None,max_length=32)
 
 
@@ -66,6 +69,9 @@ class RestoreMount(BaseModel):
 
 
 class RestoreRequest(BaseModel):
+    restore_source_files: bool = False
+    generate_compose: bool | None = None
+    source_folder: str | None = Field(default=None,max_length=128)
     target_image: str | None = Field(default=None,max_length=384)
     stack_name: str | None = Field(default=None,max_length=128)
     allow_unverified_stack: bool = False
@@ -77,9 +83,16 @@ class RestoreRequest(BaseModel):
     confirmed: bool = False
 
 
+class SourceExportRequest(BaseModel):
+    folder: str = Field(min_length=1,max_length=128)
+    edits: dict[str,str] = Field(default_factory=dict,max_length=32)
+    confirmed: bool = False
+
+
 class ProjectBackupRequest(BaseModel):
     name: str = Field(min_length=1,max_length=128)
     confirmed: bool = False
+    archive_password: str = Field(default='',max_length=256)
     remote_storage_id: str | None = Field(default=None,max_length=32)
 
 
@@ -88,6 +101,9 @@ class ProjectMemberRequest(RestoreRequest):
 
 
 class ProjectRestoreRequest(BaseModel):
+    restore_source_files: bool = False
+    generate_compose: bool | None = None
+    source_folder: str | None = Field(default=None,max_length=128)
     name: str = Field(min_length=1,max_length=128)
     members: list[ProjectMemberRequest] = Field(min_length=1,max_length=64)
     confirmed: bool = False
@@ -104,6 +120,10 @@ class ScheduleRequest(BaseModel):
     keep: int = Field(default=7,ge=0,le=365)
     enabled: bool = True
     confirmed: bool = False
+
+
+class ImportPassword(BaseModel):
+    archive_password: str = Field(default="",max_length=256)
 
 
 class ConfirmRequest(BaseModel):
@@ -178,6 +198,9 @@ def create_app(engine=None, store=None, static_dir=None, backups=None, restores=
     @asynccontextmanager
     async def lifespan(app):
         store.init()
+        from .archive_crypto import load_password
+        password=load_password(store.filename.parent)
+        backups.archive_password=password
         backups.initialize()
         restores.initialize()
         remotes.initialize()
@@ -195,7 +218,13 @@ def create_app(engine=None, store=None, static_dir=None, backups=None, restores=
 
     @app.middleware('http')
     async def security_headers(request, call_next):
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            # Unknown exceptions may include source text, credentials, or raw
+            # SDK payloads. Keep diagnostics to the class, never the payload.
+            LOG.error('Unhandled CBU request failure (%s)',type(exc).__name__)
+            response=JSONResponse({'detail':'Internal CBU error. Check server configuration and logs.'},status_code=500)
         response.headers['X-Content-Type-Options'] = 'nosniff'
         response.headers['X-Frame-Options'] = 'DENY'
         response.headers['Referrer-Policy'] = 'no-referrer'
@@ -284,7 +313,7 @@ def create_app(engine=None, store=None, static_dir=None, backups=None, restores=
                 'container_states': container_dashboard_states(containers),
                 # Keep the legacy API field for clients; the Dashboard no longer displays it.
                 'recent': [container_summary(c) for c in sorted(containers, key=lambda x: x.get('Created', 0), reverse=True)[:8]],
-                'warnings': warnings, 'backups': backups.list()}
+                'warnings': ['Docker reported volume warnings. Check the Docker host.'] if warnings else [], 'backups': backups.list()}
 
     @app.get('/api/containers', dependencies=[Depends(require_user)])
     def containers():
@@ -307,7 +336,7 @@ def create_app(engine=None, store=None, static_dir=None, backups=None, restores=
     @app.get('/api/volumes', dependencies=[Depends(require_user)])
     def volumes():
         values, warnings = engine.volumes(); containers = engine.containers()
-        return {'items': sorted([volume_summary(v, containers) for v in values], key=lambda v: v['name'].lower()), 'warnings': warnings}
+        return {'items': sorted([volume_summary(v, containers) for v in values], key=lambda v: v['name'].lower()), 'warnings': ['Docker reported volume warnings. Check the Docker host.'] if warnings else []}
 
     @app.get('/api/volumes/{resource}', dependencies=[Depends(require_user)])
     def inspect_volume(resource: str):
@@ -327,13 +356,19 @@ def create_app(engine=None, store=None, static_dir=None, backups=None, restores=
             if restores.active():
                 raise BackupError("Wait for the restore operation to finish.")
             metadata=remotes.metadata(payload.remote_storage_id)
-            return backups.start(payload.container_id, payload.mode, payload.confirmed, **({'schedule':metadata} if metadata else {}))
+            return backups.start(payload.container_id, payload.mode, payload.confirmed, archive_password=payload.archive_password, **({'schedule':metadata} if metadata else {}))
 
     @app.get('/api/backups/{jid}/download', dependencies=[Depends(require_user)])
     def backup_download(jid: str):
-        path, filename = backups.claim_download(jid)
+        path, filename = backups.claim_protected_download(jid)
         return LeasedFileResponse(path, filename=filename, media_type='application/octet-stream',
                                   headers={'Cache-Control':'no-store'},release=lambda:backups.release_download(jid))
+
+    @app.post('/api/backups/{jid}/protect',status_code=202,dependencies=[Depends(require_user),Depends(csrf)])
+    def backup_protect(jid:str):
+        with operations:
+            if restores.active():raise BackupError('Wait for the restore operation to finish.')
+            return backups.protect(jid)
 
     @app.post('/api/backups/{jid}/delete', dependencies=[Depends(require_user), Depends(csrf)])
     def backup_delete(jid: str):
@@ -376,8 +411,8 @@ def create_app(engine=None, store=None, static_dir=None, backups=None, restores=
     def storage_archives(sid:str):return remotes.list_archives(sid)
 
     @app.post('/api/storage/{sid}/archives/{aid}/import',status_code=202,dependencies=[Depends(require_user),Depends(csrf)])
-    def storage_import(sid:str,aid:str):
-        with operations:return remotes.queue_import(sid,aid)
+    def storage_import(sid:str,aid:str,payload:ImportPassword|None=None):
+        with operations:return remotes.queue_import(sid,aid,payload.archive_password if payload else None)
 
     @app.post('/api/storage/{sid}/archives/{aid}/delete',dependencies=[Depends(require_user),Depends(csrf)])
     def storage_archive_delete(sid:str,aid:str,payload:ConfirmRequest):return remotes.delete_archive(sid,aid,payload.confirmed)
@@ -450,22 +485,29 @@ def create_app(engine=None, store=None, static_dir=None, backups=None, restores=
                         writer.write(chunk);size+=len(chunk)
             if not size:
                 raise RestoreError('The uploaded file is empty.')
-            return await run_in_threadpool(restores.ingest,tmp,filename)
+            try:password=unquote(request.headers.get("X-CBU-Archive-Password",""),errors="strict")
+            except UnicodeError:raise RestoreError("Invalid archive password encoding.") from None
+            if len(password)>256:raise RestoreError("Invalid archive password length.")
+            return await run_in_threadpool(restores.ingest,tmp,filename,password)
         finally:
             tmp.unlink(missing_ok=True)
             import_guard.release()
 
     @app.post('/api/restores/imports/from-backup/{jid}',status_code=201,dependencies=[Depends(require_user),Depends(csrf)])
-    def restore_local_import(jid:str):
+    def restore_local_import(jid:str,payload:ImportPassword|None=None):
         if not import_guard.acquire(blocking=False):
             raise RestoreError('Another archive is being imported.')
         try:
             path,name=backups.download(jid)
-            return restores.ingest(path,name)
+            return restores.ingest(path,name,payload.archive_password if payload else None)
         finally:import_guard.release()
 
+    @app.post('/api/restores/imports/{iid}/verify-password',dependencies=[Depends(require_user),Depends(csrf)])
+    def verify_restore_password(iid:str,payload:ImportPassword):
+        return restores.verify_import_password(iid,payload.archive_password)
+
     def plan_view(plan):
-        return {k:v for k,v in plan.items() if k!='network_definitions'}
+        return public_restore_plan(plan)
 
     @app.get('/api/restores/imports/{iid}/plan',dependencies=[Depends(require_user)])
     def restore_plan(iid:str):
@@ -502,7 +544,40 @@ def create_app(engine=None, store=None, static_dir=None, backups=None, restores=
         with operations:
             if restores.active():raise BackupError('Wait for the restore operation to finish.')
             metadata=remotes.metadata(payload.remote_storage_id)
-            return projects.start_backup(backups,payload.name,payload.confirmed, **({'schedule':metadata} if metadata else {}))
+            return projects.start_backup(backups,payload.name,payload.confirmed, archive_password=payload.archive_password, **({'schedule':metadata} if metadata else {}))
+
+    def source_bundle(iid):
+        from .project_files import BUNDLE
+        from .restore_archive import read_json
+        root=restores.import_path(iid)
+        manifest=read_json(root/'manifest.json')
+        if manifest.get('format') not in ('CBU','CBU-PROJECT') or not manifest.get('source_files'):
+            raise RestoreError('No original Compose source files in this archive.')
+        return root/BUNDLE,manifest['source_files']
+
+    @app.get('/api/projects/imports/{iid}/files',dependencies=[Depends(require_user)])
+    def project_files_list(iid:str):
+        from .project_files import inspect_bundle,MAX_EDIT
+        with restores.lock:
+            path,entry=source_bundle(iid)
+            files=inspect_bundle(path,entry)
+            return {'files':[{'path':name,'size':m.size,'editable':m.size<=MAX_EDIT} for name,m in sorted(files.items()) if m.isreg()],
+                    'compose_files':entry['compose_files'],'destination':os.getenv('CBU_RESTORED_PROJECTS_HOST_DIR','/restored-projects')}
+
+    @app.post('/api/projects/imports/{iid}/files/read',dependencies=[Depends(require_user),Depends(csrf)])
+    def project_files_read(iid:str):
+        # Even administrators cannot retrieve original plaintext source files
+        # through HTTP. Any file, not just .env, may contain credentials.
+        raise HTTPException(403,'Original source contents are confidential. Restore the files to the configured host directory.')
+
+    @app.post('/api/projects/imports/{iid}/files/export',dependencies=[Depends(require_user),Depends(csrf)])
+    def project_files_export(iid:str,payload:SourceExportRequest):
+        from .project_files import export
+        if not payload.confirmed:raise RestoreError('Confirm export of confidential project files.')
+        with restores.lock:
+            if restores.active():raise RestoreError('Wait for the restore operation to finish.')
+            path,entry=source_bundle(iid)
+            return export(path,entry,payload.folder,payload.edits)
 
     @app.get('/api/projects/imports/{iid}/plan',dependencies=[Depends(require_user)])
     def project_restore_plan(iid:str):

@@ -128,7 +128,7 @@ class ScheduleManager:
     def loop(self):
         while not self.stop.is_set():
             try:self.tick()
-            except Exception:LOG.exception('Schedule processing failed')
+            except Exception:LOG.error('Schedule processing failed')
             self.wake.wait(5);self.wake.clear()
 
     def targets(self):
@@ -301,7 +301,7 @@ class ScheduleManager:
         except (BackupError,DockerError,StorageFull) as exc:
             self.finish(run,'failed',str(exc))
         except Exception:
-            LOG.exception('Scheduled backup launch failed')
+            LOG.error('Scheduled backup launch failed')
             self.finish(run,'failed','Scheduled backup launch failed. Check CBU logs.')
         self.save()
 
@@ -311,7 +311,7 @@ class ScheduleManager:
         if not keep:item['retention_pending']=False;return
         # Missing files must never count toward the number of retained usable archives.
         jobs=sorted((j for j in self.backups._all() if j.get('schedule_id')==item['id'] and j.get('schedule_run_id')
-                     and j['status']=='completed' and j.get('remote_status') not in ('pending','running','failed') and j.get('size') and (self.backups.archives/(j['id']+'.cbu')).is_file()),key=lambda j:(j['created_at'],j['id']),reverse=True)
+                     and j['status']=='completed' and j.get('remote_status') not in ('pending','running','failed') and j.get('size') and self.backups.archive_path(j).is_file()),key=lambda j:(j['created_at'],j['id']),reverse=True)
         for job in jobs[keep:]:
             # Never delete a backup pinned by an HTTP download, import or unfinished recovery.
             try:self.backups.delete(job['id'])
@@ -320,7 +320,7 @@ class ScheduleManager:
             if prior:prior['archive_deleted']=True
             latest=next((r for r in reversed(self.state['runs']) if r['schedule_id']==item['id'] and r['status']=='completed'),None)
             if latest:latest['retention_deleted']+=1
-        remaining=[j for j in self.backups._all() if j.get('schedule_id')==item['id'] and j.get('schedule_run_id') and j['status']=='completed' and j.get('remote_status') not in ('pending','running','failed') and j.get('size') and (self.backups.archives/(j['id']+'.cbu')).is_file()]
+        remaining=[j for j in self.backups._all() if j.get('schedule_id')==item['id'] and j.get('schedule_run_id') and j['status']=='completed' and j.get('remote_status') not in ('pending','running','failed') and j.get('size') and self.backups.archive_path(j).is_file()]
         item['retention_pending']=len(remaining)>keep
 
     def tick(self):

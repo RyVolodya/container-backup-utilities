@@ -15,6 +15,53 @@ class DockerNotFound(DockerError):
     pass
 
 
+def not_found(method, endpoint):
+    # Include the operation and resource, but never daemon text, query strings,
+    # request JSON (which can include environment values), or credentials.
+    return DockerNotFound(f'Docker Engine {method} {endpoint.split("?")[0]} returned HTTP 404 (resource not found).')
+
+
+def helper_image_reference(engine, running):
+    """Use only the exact image of this running CBU instance.
+
+    Some engines can still resolve the configured tag even if lookup by ID
+    fails. Never run a newly pulled or otherwise different helper version.
+    """
+    expected = running['Image']
+    try:
+        if engine.inspect_image(expected).get('Id') == expected:
+            return expected
+    except DockerNotFound:
+        pass
+    reference = (running.get('Config') or {}).get('Image')
+    if reference and reference != expected:
+        try:
+            if engine.inspect_image(reference).get('Id') == expected:
+                return reference
+        except DockerNotFound:
+            pass
+    raise DockerError(
+        'The running CBU container image is unavailable by its original ID, '
+        'and no matching original image reference was found. Pull or rebuild '
+        'the CBU image and recreate the CBU container without deleting its /data volume.')
+
+
+def create_cbu_helper(engine, name, config, running):
+    """Recheck the helper image at creation and protect against a moved tag."""
+    image = helper_image_reference(engine, running)
+    cid = engine.create_helper(name, {**config, 'Image': image})
+    if image != running['Image']:
+        # A tag can move between inspect and create. Check the actual created
+        # (not yet started) helper before executing any code from that image.
+        try:
+            if engine.inspect_container(cid).get('Image') != running['Image']:
+                raise DockerError('CBU helper image changed before creation. Recreate CBU using its current image and retry.')
+        except Exception:
+            engine.remove_helper(cid)
+            raise
+    return cid
+
+
 class UnixConnection(http.client.HTTPConnection):
     def __init__(self, path, timeout=10):
         super().__init__('localhost', timeout=timeout)
@@ -36,7 +83,7 @@ class DockerEngine:
             conn.request('GET', endpoint, headers={'Accept': 'application/json'})
             response = conn.getresponse()
             if response.status == 404:
-                raise DockerNotFound('Docker resource no longer exists.')
+                raise not_found('GET', endpoint)
             if response.status != 200:
                 raise DockerError(f'Docker Engine returned HTTP {response.status}.')
             return json.loads(response.read())
@@ -97,7 +144,7 @@ class DockerEngine:
             conn.request(method, url, body=body, headers=headers)
             response = conn.getresponse()
             if response.status == 404:
-                raise DockerNotFound('Docker resource no longer exists.')
+                raise not_found(method, endpoint)
             if response.status not in (200, 201, 204, 304):
                 # Never surface arbitrary daemon bodies: they can contain secrets.
                 raise DockerError(f'Docker Engine {method} {endpoint.split("?")[0]} returned HTTP {response.status}.')
@@ -228,7 +275,7 @@ def network_summary(n):
     return {'id': n['Id'], 'name': n.get('Name'), 'driver': n.get('Driver'),
             'scope': n.get('Scope'), 'ipv6': n.get('EnableIPv6', False),
             'internal': n.get('Internal', False), 'attachable': n.get('Attachable', False),
-            'ipam': (n.get('IPAM') or {}).get('Config') or [], 'created': n.get('Created'),
+            'ipam': [{k:item[k] for k in ('Subnet','IPRange','Gateway','AuxiliaryAddresses') if k in item} for item in (n.get('IPAM') or {}).get('Config') or []], 'created': n.get('Created'),
             'stack': (n.get('Labels') or {}).get('com.docker.compose.project') or (n.get('Labels') or {}).get('cbu.project.name')}
 
 
@@ -270,6 +317,6 @@ def container_detail(c):
         'networks': [{'name': name, 'id': n.get('NetworkID'), 'ipv4': n.get('IPAddress'),
                       'ipv6': n.get('GlobalIPv6Address'), 'gateway': n.get('Gateway'),
                       'ipv6_gateway': n.get('IPv6Gateway'), 'mac': n.get('MacAddress'),
-                      'aliases': n.get('Aliases') or [], 'ipam': n.get('IPAMConfig') or {}}
+                      'aliases': n.get('Aliases') or [], 'ipam': {k:v for k,v in (n.get('IPAMConfig') or {}).items() if k in ('IPv4Address','IPv6Address','LinkLocalIPs')}}
                      for name, n in (ns.get('Networks') or {}).items()]
     }

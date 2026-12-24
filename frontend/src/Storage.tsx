@@ -1,4 +1,5 @@
 import {HistoryDelete} from './HistoryDelete';
+import {ArchivePasswordDialog,type ArchiveProgress} from './ArchivePasswordDialog';
 import {useEffect,useState,type FormEvent} from 'react';
 import {api,ApiError,type BackupJob,type BackupList} from './api';
 
@@ -8,7 +9,7 @@ type SFTPAuth='password'|'key';
 type HostKey={host:string;port:number;fingerprint:string;algorithm:string};
 type Profile={id:string;name:string;kind:Protocol;host?:string;port?:number;username?:string;fingerprint?:string;sftp_auth?:SFTPAuth;password_configured?:boolean;private_key_configured?:boolean;folder:string;share?:string;encrypt?:boolean;require_signing?:boolean;smb_dialect?:Dialect;endpoint?:string;bucket?:string;region?:string;path_style?:boolean;credentials_configured:boolean};
 type Draft={name:string;kind:Protocol;host:string;port:number;username:string;password:string;private_key:string;passphrase:string;fingerprint:string;sftp_auth:SFTPAuth;folder:string;share:string;encrypt:boolean;require_signing:boolean;smb_dialect:Dialect;endpoint:string;bucket:string;region:string;access_key:string;secret_key:string;session_token:string;path_style:boolean;clear_secrets:boolean};
-type Archive={id:string;filename:string;target:string;kind:'container'|'project';size:number;created_at:string;sha256:string};
+type Archive={id:string;encrypted?:boolean;filename:string;target:string;kind:'container'|'project';size:number;created_at:string;sha256:string};
 type ImportJob={id:string;storage_id:string;archive_id:string;created_at:string;status:string;phase:string;progress:number;speed?:number;filename?:string;kind?:string;import_id?:string;error?:string};
 type State={profiles:Profile[];uploads:BackupJob[];imports:ImportJob[]};
 type Catalog={items:Archive[];invalid:number;space:{total:number;free:number}|null};
@@ -29,11 +30,12 @@ export function RemoteStatus({job:j}:{job:BackupJob}){
   if(!j.remote_storage_id)return null;
   return <div className="remote-status"><div className="job-stage"><strong>Remote copy</strong><Status value={j.remote_status||'pending'}/></div><div className="muted">{j.remote_phase||'Waiting'}{active(j.remote_status)&&j.remote_speed? ' · '+size(j.remote_speed)+'/s':''}</div>
   {active(j.remote_status)&&<progress value={j.remote_progress||0} max={100}/>}
-  {j.remote_error&&<p className="backup-warning">{j.remote_error} Local copy is retained; retry in Storage.</p>}
+  {j.remote_error&&<p className="backup-warning">{j.remote_error} {j.status==='completed'?'Local copy is retained; retry in Storage.':'Fix the local backup error and create a new backup.'}</p>}
   {j.remote_warning&&<p className="backup-warning">{j.remote_warning}</p>}</div>;
 }
 
 export function Storage({onExpired}:{onExpired:()=>void}){
+  const [passwordTarget,setPasswordTarget]=useState<{storageId:string;archive:Archive}|null>(null);
   const [hostKey,setHostKey]=useState<HostKey|null>(null);
   const [state,setState]=useState<State|null>(null),[draft,setDraft]=useState<Draft|null>(null),[editing,setEditing]=useState<string|null>(null);
   const [busy,setBusy]=useState(false),[error,setError]=useState(''),[success,setSuccess]=useState(''),[selected,setSelected]=useState(''),[catalog,setCatalog]=useState<Catalog|null>(null);
@@ -68,12 +70,36 @@ export function Storage({onExpired}:{onExpired:()=>void}){
   }
   async function save(e:FormEvent){e.preventDefault();if(!draft)return;await act(async()=>{await api(editing?'/storage/'+editing+'/update':'/storage',draft);if(editing)setTests(t=>({...t,[editing]:'Not tested'}));setDraft(null);setEditing(null);},'Storage profile saved. Use Test connection before backing up.');}
   async function browse(id:string){setSelected(id);setCatalog(null);setDeleteArchive(null);if(!id)return;await act(async()=>{setCatalog(await api<Catalog>('/storage/'+id+'/archives'));},'Repository loaded.');}
+  async function importRemote(password:string,progress:(value:ArchiveProgress)=>void,signal:AbortSignal){
+    if(!passwordTarget)return;
+    const {storageId,archive}=passwordTarget;
+    const queued=await api<ImportJob>('/storage/'+storageId+'/archives/'+archive.id+'/import',{archive_password:password},signal);
+    // Remote transfers are asynchronous. Keep the dialog open until that
+    // specific job succeeds or fails, so a wrong password is shown here.
+    // After queueing the user can also close the dialog and use history.
+    progress({text:'Queued for remote import…',background:true});
+    while(!signal.aborted){
+      const current=await api<State>('/storage',undefined,signal);
+      setState(current);
+      const job=current.imports.find(r=>r.id===queued.id);
+      if(!job)throw new Error('Remote import is no longer in recent history. Check Remote import history before retrying.');
+      if(job.status==='failed')throw new Error(job.error||'Remote archive import failed.');
+      if(job.status==='completed'){
+        setSuccess('Remote archive verified. Ready in Restore.');
+        return;
+      }
+      progress({text:job.phase+(job.speed?' · '+size(job.speed)+'/s':''),percent:job.progress,background:true});
+      await new Promise(resolve=>setTimeout(resolve,1500));
+    }
+  }
   const p=state?.profiles.find(p=>p.id===selected);
   const currentProfile=state?.profiles.find(p=>p.id===editing);
   const candidate=hostKey&&draft?.kind==='sftp'&&hostKey.host===draft.host.trim()&&hostKey.port===draft.port?hostKey:null;
   const dest=(id?:string)=>state?.profiles.find(p=>p.id===id)?.name||'Removed profile';
   const job=local.find(j=>j.id===copyId);
   return <>
+    {passwordTarget&&<ArchivePasswordDialog filename={passwordTarget.archive.filename} required={!!passwordTarget.archive.encrypted}
+      action="Import for restore" onClose={()=>setPasswordTarget(null)} onExpired={onExpired} onSubmit={importRemote}/>}
     {error&&<div className="alert" role="alert">{error} <button className="text-button" onClick={()=>setError('')}>Dismiss</button></div>}
     {success&&<p className="muted" role="status">{success}</p>}
     <section className="panel">
@@ -127,11 +153,11 @@ export function Storage({onExpired}:{onExpired:()=>void}){
     </form></section>}
     <section className="panel"><h2>Remote archives</h2>{deleteArchive&&<div className="backup-warning"><p> Permanently delete {deleteArchive.filename} from this remote repository? Local backups are unaffected.</p><div className="toolbar"><button disabled={busy} onClick={()=>void act(async()=>{await api('/storage/'+selected+'/archives/'+deleteArchive.id+'/delete',{confirmed:true});setDeleteArchive(null);setCatalog(await api<Catalog>('/storage/'+selected+'/archives'));},'Remote archive deleted.')}>Delete remote archive</button><button onClick={()=>setDeleteArchive(null)}>Cancel</button></div></div>}<div className="toolbar"><select value={selected} disabled={busy} onChange={e=>void browse(e.target.value)}><option value="">Choose a storage repository</option>{state?.profiles.map(p=><option key={p.id} value={p.id}>{p.name} · {p.kind.toUpperCase()}</option>)}</select><button disabled={!selected||busy} onClick={()=>void browse(selected)}>Refresh archives</button></div>
       {catalog&&<>{catalog.space&&<p className="muted">{size(catalog.space.free)} free of {size(catalog.space.total)}</p>}{catalog.invalid>0&&<p className="backup-warning">{catalog.invalid} invalid or incomplete archive(s) hidden.</p>}
-      {!catalog.items.length?<div className="empty">No completed archives in {p?.name}.</div>:<div className="table-wrap"><table><thead><tr><th>Archive</th><th>Created</th><th>Size</th><th>Action</th></tr></thead><tbody>{catalog.items.map(a=><tr key={a.id}><td><strong>{a.target}</strong><small className="muted block">{a.kind} · {a.filename}</small></td><td>{date(a.created_at)}</td><td>{size(a.size)}</td><td><button disabled={busy||!!state?.imports.some(r=>r.archive_id===a.id&&active(r.status))} onClick={()=>void act(async()=>{await api('/storage/'+selected+'/archives/'+a.id+'/import',{});},'Remote import queued. Once ready, select the archive in Restore.')}>Import for restore</button><button disabled={busy} onClick={()=>setDeleteArchive(a)}>Delete</button></td></tr>)}</tbody></table></div>}</>}
+      {!catalog.items.length?<div className="empty">No completed archives in {p?.name}.</div>:<div className="table-wrap"><table><thead><tr><th>Archive</th><th>Created</th><th>Size</th><th>Action</th></tr></thead><tbody>{catalog.items.map(a=><tr key={a.id}><td><strong>{a.target}</strong><small className="muted block">{a.kind} · {a.encrypted?'Encrypted':'Legacy / unencrypted'} · {a.filename}</small></td><td>{date(a.created_at)}</td><td>{size(a.size)}</td><td><button disabled={busy||!!state?.imports.some(r=>r.archive_id===a.id&&active(r.status))} onClick={()=>{setError('');setSuccess('');setPasswordTarget({storageId:selected,archive:a});}}>Import for restore</button><button disabled={busy} onClick={()=>setDeleteArchive(a)}>Delete</button></td></tr>)}</tbody></table></div>}</>}
     </section>
-    <section className="panel"><h2>Copy an existing local backup</h2><form className="backup-form" onSubmit={e=>{e.preventDefault();void act(async()=>{await api('/backups/'+copyId+'/remote-copy',{storage_id:copyStorage});setCopyId('');setCopyStorage('');},'Remote copy queued.');}}>
-      <div className="form-grid"><label>Local archive<select required value={copyId} onChange={e=>{setCopyId(e.target.value);setCopyStorage(local.find(j=>j.id===e.target.value)?.remote_storage_id||'');}}><option value="">Choose completed backup</option>{local.filter(j=>!active(j.remote_status)&&j.remote_status!=='completed').map(j=><option key={j.id} value={j.id}>{j.container_name} · {j.filename}</option>)}</select></label><label>Destination<select required disabled={!!job?.remote_storage_id} value={copyStorage} onChange={e=>setCopyStorage(e.target.value)}><option value="">Choose remote storage</option>{state?.profiles.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label></div><button className="primary" disabled={busy||!copyId||!copyStorage}>Copy to remote storage</button></form></section>
-    <section className="panel"><h2>Remote copy history</h2>{!state?.uploads.length&&<p className="muted">No remote copies yet.</p>}{state?.uploads.map(j=><article className="backup-job" key={j.id}><div className="section-heading"><strong>{j.container_name} → {dest(j.remote_storage_id)}</strong><small className="muted">{date(j.created_at)}</small></div><RemoteStatus job={j}/>{j.remote_status==='failed'&&j.status==='completed'&&<button disabled={busy} onClick={()=>void act(async()=>{await api('/backups/'+j.id+'/remote-copy',{storage_id:j.remote_storage_id});},'Remote copy queued again.')}>Retry copy</button>}{['completed','failed'].includes(j.remote_status||'')&&['completed','failed'].includes(j.status)&&<HistoryDelete disabled={busy} onDelete={()=>act(async()=>{await api('/storage/history/copies/'+j.id+'/delete',{confirmed:true});},'Remote copy history deleted. Archives retained.')}/>}</article>)}</section>
+    <section className="panel"><h2>Copy an existing local backup</h2><p className="muted">Only encrypted archives can be copied. For an older archive, select Encrypt copy in Backups first.</p><form className="backup-form" onSubmit={e=>{e.preventDefault();void act(async()=>{await api('/backups/'+copyId+'/remote-copy',{storage_id:copyStorage});setCopyId('');setCopyStorage('');},'Remote copy queued.');}}>
+      <div className="form-grid"><label>Local archive<select required value={copyId} onChange={e=>{setCopyId(e.target.value);setCopyStorage(local.find(j=>j.id===e.target.value)?.remote_storage_id||'');}}><option value="">Choose completed backup</option>{local.filter(j=>j.encrypted&&!active(j.remote_status)&&j.remote_status!=='completed').map(j=><option key={j.id} value={j.id}>{j.container_name} · {j.filename}</option>)}</select></label><label>Destination<select required disabled={!!job?.remote_storage_id} value={copyStorage} onChange={e=>setCopyStorage(e.target.value)}><option value="">Choose remote storage</option>{state?.profiles.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label></div><button className="primary" disabled={busy||!copyId||!copyStorage}>Copy to remote storage</button></form></section>
+    <section className="panel"><h2>Remote copy history</h2>{!state?.uploads.length&&<p className="muted">No remote copies yet.</p>}{state?.uploads.map(j=><article className="backup-job" key={j.id}><div className="section-heading"><strong>{j.container_name} → {dest(j.remote_storage_id)}</strong><small className="muted">{date(j.created_at)}</small></div><RemoteStatus job={j}/>{j.remote_status==='failed'&&j.status==='completed'&&j.encrypted&&<button disabled={busy} onClick={()=>void act(async()=>{await api('/backups/'+j.id+'/remote-copy',{storage_id:j.remote_storage_id});},'Remote copy queued again.')}>Retry copy</button>}{['completed','failed'].includes(j.remote_status||'')&&['completed','failed'].includes(j.status)&&<HistoryDelete disabled={busy} onDelete={()=>act(async()=>{await api('/storage/history/copies/'+j.id+'/delete',{confirmed:true});},'Remote copy history deleted. Archives retained.')}/>}</article>)}</section>
     <section className="panel"><h2>Remote import history</h2>{!state?.imports.length&&<p className="muted">No remote imports yet.</p>}{state?.imports.map(r=><article className="backup-job" key={r.id}><div className="section-heading"><strong>{r.filename||r.archive_id.slice(0,8)} · {dest(r.storage_id)}</strong><Status value={r.status}/></div><p>{r.phase}{r.speed&&active(r.status)?' · '+size(r.speed)+'/s':''}</p>{active(r.status)&&<progress value={r.progress} max={100}/>} {r.error&&<p className="alert">{r.error}</p>}{r.status==='completed'&&<p className="muted">Ready in Restore. No Docker resources have been changed yet.</p>}{['completed','failed'].includes(r.status)&&<HistoryDelete disabled={busy} onDelete={()=>act(async()=>{await api('/storage/history/imports/'+r.id+'/delete',{confirmed:true});},'Remote import history deleted. Imported archive retained.')}/>}</article>)}</section>
   </>;
 }

@@ -14,7 +14,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from . import __version__
-from .docker_api import DockerError, DockerNotFound
+from .docker_api import DockerError, DockerNotFound, helper_image_reference, create_cbu_helper
 from .storage import GuardedWriter, StorageFull, ensure_space
 
 LOG = logging.getLogger(__name__)
@@ -82,22 +82,26 @@ class BackupManager:
         self.engine = engine
         self.root = Path(root)
         self.jobs = self.root / 'jobs'
-        self.work = self.root / '.work'
+        self.work = self.root / 'backup-container'
+        self.project_work = self.root / 'backup-project'
+        self.legacy_work = self.root / '.work'
         self.archives = self.root / 'archives'
         self.self_reference = self_reference or os.getenv('CBU_SELF_CONTAINER') or socket.gethostname()
         self.lock = threading.RLock()
         self.worker = None
         self.download_leases = {}
+        self.archive_password = None
+        self.archive_origin = uuid.uuid4().hex
 
     def initialize(self):
-        for d in (self.root, self.jobs, self.work, self.archives):
+        for d in (self.root, self.jobs, self.work, self.project_work, self.archives):
             d.mkdir(mode=0o700, exist_ok=True, parents=True)
             d.chmod(0o700)
         # A previous CBU crash can leave a stopped source, helper or image.
         # Replay the small durable cleanup journal before accepting new work.
         for job in self._all():
-            if job['status'] == 'completed':
-                shutil.rmtree(self.work / job['id'], ignore_errors=True)
+            if job['status'] == 'completed' or (job['status']=='failed' and not job.get('helper')):
+                self._discard_work(job['id'])
             if job['status'] in ACTIVE or job.get('restart_ids') or job.get('restart_needed') or job.get('helper') or job.get('snapshot'):
                 job['status'] = 'failed'
                 job['stage'] = 'Interrupted backup'
@@ -106,6 +110,8 @@ class BackupManager:
                     self._discard_files(job['id'])
                 job['finished_at'] = now()
                 self._write(job)
+        from .project_source import cleanup_previews
+        cleanup_previews(self)
 
     def close(self):
         if self.worker and self.worker.is_alive():
@@ -131,7 +137,7 @@ class BackupManager:
 
     @staticmethod
     def public(job):
-        keys = ('id','kind','member_count','container_id','container_name','mode','status','progress','stage','created_at','finished_at','filename','size','sha256','error','warnings','schedule_id','schedule_run_id','scheduled_for','remote_storage_id','remote_status','remote_phase','remote_progress','remote_bytes','remote_speed','remote_error','remote_warning','remote_finished_at')
+        keys = ('id','kind','member_count','container_id','container_name','mode','status','progress','stage','failed_stage','created_at','finished_at','filename','size','sha256','error','warnings','schedule_id','schedule_run_id','scheduled_for','remote_storage_id','remote_status','remote_phase','remote_progress','remote_bytes','remote_speed','remote_error','remote_warning','remote_finished_at','encrypted','source_files_included')
         return {**{k: job.get(k) for k in keys}, 'recovery_needed':bool(job.get('restart_ids') or job.get('restart_needed') or job.get('helper') or job.get('snapshot')) if job['status']=='failed' else False}
 
     def list(self):
@@ -188,29 +194,60 @@ class BackupManager:
             warnings.append('Host-specific devices or privileged settings may require manual configuration during restore.')
         if str(host.get('NetworkMode','')).startswith('container:') or (not project_ids and str(host.get('PidMode','')).startswith('container:')) or str(host.get('IpcMode','')).startswith('container:') or host.get('VolumesFrom'):
             warnings.append('Container references another container. A single-container backup does not include its dependencies.')
-        if labels.get('com.docker.compose.project') and not project_ids:
-            warnings.append('This is a Compose service. Other services, .env and original Compose project files are not included.')
+        if not project_ids:
+            if labels.get('com.docker.compose.project') or labels.get('cbu.project.name'):
+                warnings.append('This is a Compose service. Other containers and their private data are not included; original source files may describe the entire project.')
+            else:
+                warnings.append('No original Compose project labels detected. Runtime configuration and mounted data are included, but original Compose source files cannot be located.')
         conflicts = []
         for other in self.engine.containers():
             if other['Id'] == source['Id'] or other['Id'] in (project_ids or ()) or other.get('State') not in ('running','paused','restarting'):
                 continue
             if any(om.get('RW', True) and same_storage(m, om) for m in mounts if not external_mount(m) and not (other['Id']==me['Id'] and managed_source(m)) for om in other.get('Mounts') or []):
                 conflicts.append((other.get('Names') or [other['Id'][:12]])[0].lstrip('/'))
+        if any(not external_mount(m) for m in mounts):
+            helper_image_reference(self.engine, me)
         if conflicts:
             warnings.append('Running containers share writable storage: ' + ', '.join(sorted(conflicts)) + '. Stop them manually for a consistent backup.')
         return source, me, data_mount, mounts, warnings, conflicts
 
     def preflight(self, cid):
-        source, _, _, mounts, warnings, conflicts = self.plan(cid)
+        source, me, data_mount, mounts, warnings, conflicts = self.plan(cid)
         try:
             ensure_space(self.root)
         except StorageFull as exc:
             raise BackupError(str(exc)) from exc
+        from .projects import project_name
+        from .project_source import preview
+        sources=preview(self,[source],[(source,me,data_mount,mounts,warnings,conflicts)]) if project_name(source) else None
         return {'id':source['Id'], 'name':source_name(source), 'running':bool(source['State'].get('Running')),
                 'mounts':[{'type':m['Type'],'source':m.get('Name') or m['Source'],'destination':m['Destination'],'external':external_mount(m)} for m in mounts],
-                'warnings':warnings, 'consistent_available':not conflicts, 'free_bytes':shutil.disk_usage(self.root).free}
+                'warnings':warnings, 'consistent_available':not conflicts, 'free_bytes':shutil.disk_usage(self.root).free,'source_files':sources}
 
-    def start(self, cid, mode, confirmed, schedule=None):
+    def encryption_password(self,override=None):
+        from .archive_crypto import password_bytes
+        password=override or self.archive_password
+        if password:
+            try:password_bytes(password)
+            except ValueError as exc:raise BackupError(str(exc)) from None
+        return password
+
+    def named_archive_path(self,job):
+        from .archive_file import valid_filename
+        filename=job.get('filename')
+        if not valid_filename(filename):raise BackupError('Invalid backup filename.')
+        return self.archives/filename
+
+    def archive_path(self,job):
+        named=self.named_archive_path(job)
+        return named if named.is_file() else self.archives/(job['id']+'.cbu')
+
+    def archive_metadata(self,job):
+        from .archive_file import metadata
+        return metadata(job,self.archive_origin)
+
+    def start(self, cid, mode, confirmed, schedule=None, archive_password=None):
+        password=self.encryption_password(archive_password)
         if mode not in ('consistent','live') or not confirmed:
             raise BackupError('Explicit confirmation and a valid backup mode are required.')
         with self.lock:
@@ -224,17 +261,25 @@ class BackupManager:
             job = {'id':jid,'container_id':plan['id'],'container_name':plan['name'],'mode':mode,
                    'status':'queued','stage':'Queued','progress':0,'created_at':now(),
                    'filename':f'{name}-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{jid[:8]}.cbu',
-                   'warnings':plan['warnings'],'error':None,'restart_needed':False,
+                   'warnings':plan['warnings'],'source_expected':bool((plan.get('source_files') or {}).get('available')),'error':None,'restart_needed':False,
                    'helper':None,'snapshot':None}
             if schedule:job.update(schedule)
             self._write(job)
-            self.worker = threading.Thread(target=self._run, args=(job,), daemon=True, name='cbu-backup')
+            self.worker = threading.Thread(target=self._run, args=(job,password), daemon=True, name='cbu-backup')
             self.worker.start()
             return self.public(job)
 
     def _update(self, job, progress, stage):
         job.update(status='running', progress=progress, stage=stage)
         self._write(job)
+
+    def _record_failed(self, job, exc, types, fallback):
+        failed_stage=job.get('stage') or 'Checking backup'
+        message=str(exc) if isinstance(exc,types) else fallback
+        # Only log the stage and exception class; daemon bodies, raw container
+        # config and file contents must never enter the logs.
+        LOG.error('Backup %s failed at %s (%s)',job['id'],failed_stage,type(exc).__name__)
+        job.update(status='failed',stage='Failed',failed_stage=failed_stage,error=message,finished_at=now())
 
     def _restart(self, job):
         # Project journal: restart in dependency order, continuing after a failure.
@@ -296,9 +341,13 @@ class BackupManager:
                 f(job)
             except Exception:
                 ok = False
-                LOG.exception('Backup recovery operation failed for %s',job['id'])
+                LOG.warning('Backup recovery operation failed for %s',job['id'])
                 if msg not in job['warnings']:
                     job['warnings'].append(msg)
+        # No helper can still write plaintext: erase staging even when a
+        # source restart or snapshot deletion requires later recovery.
+        if not job.get('helper'):
+            self._discard_work(job['id'])
         self._write(job)
         return ok
 
@@ -313,10 +362,19 @@ class BackupManager:
                 self._discard_files(jid)
             return self.public(job)
 
+    def _discard_work(self,jid):
+        if not JOB_ID.fullmatch(jid):raise BackupError('Invalid backup job ID.')
+        for stage in (self.work,self.project_work,self.legacy_work):
+            shutil.rmtree(stage/jid,ignore_errors=True)
+            if (stage/jid).exists():
+                LOG.warning('Private staging cleanup incomplete for %s; retry on restart.',jid)
+
     def _discard_files(self, jid):
-        shutil.rmtree(self.work/jid, ignore_errors=True)
+        self._discard_work(jid)
         (self.archives/(jid+'.part')).unlink(missing_ok=True)
         (self.archives/(jid+'.cbu')).unlink(missing_ok=True)
+        job=self._read(jid)
+        if job.get('filename'):self.named_archive_path(job).unlink(missing_ok=True)
 
     def copy_mount(self, job, work, i, m, me, data_mount):
         dest = work / 'mounts' / str(i).zfill(3)
@@ -337,7 +395,7 @@ class BackupManager:
                               'CapAdd':['DAC_OVERRIDE'],'RestartPolicy':{'Name':'no'},
                               'LogConfig':{'Type':'none'}}}
         try:
-            cid = self.engine.create_helper(helper, config)
+            cid = create_cbu_helper(self.engine, helper, config, me)
             self.engine.start_container(cid)
             status=self.engine.wait_container(cid)
             if status.get('StatusCode')!=0 or status.get('Error') or not (dest/'kind.json').is_file():
@@ -353,9 +411,22 @@ class BackupManager:
         finally:
             self._cleanup_helper(job)
 
-    def _run(self, job):
+    def snapshot_metadata(self, tag, image_id):
+        # The commit ID is always retained as the expected archive identity.
+        # A containerd-backed engine may only resolve a fresh snapshot by tag.
+        try:
+            return self.engine.inspect_image(image_id)
+        except DockerNotFound:
+            return self.engine.inspect_image(tag)
+
+    @staticmethod
+    def verify_snapshot_metadata(snapshot, identity):
+        if snapshot.get('Id') not in identity['identities']:
+            raise BackupError('Snapshot inspection does not match the verified image archive.')
+
+    def _run(self, job, password=None):
         jid=job['id']; work=self.work/jid
-        part=self.archives/(jid+'.part'); final=self.archives/(jid+'.cbu')
+        part=self.archives/(jid+'.part'); final=self.named_archive_path(job)
         try:
             self._update(job,3,'Checking source and storage')
             source, me, data_mount, mounts, warnings, conflicts=self.plan(job['container_id'])
@@ -393,7 +464,9 @@ class BackupManager:
             job['snapshot']=tag
             self._write(job)
             image_id=self.engine.commit_container(source['Id'],tag,pause=job['mode']=='live')
-            write_json(work/'image-snapshot.json',self.engine.inspect_image(image_id))
+            self._update(job,15,'Inspecting container image snapshot')
+            snapshot=self.snapshot_metadata(tag,image_id)
+            write_json(work/'image-snapshot.json',snapshot)
             entries=[]
             for i,m in enumerate(mounts):
                 self._update(job,25+int(35*i/max(1,len(mounts))),f'Copying mount {i+1} of {len(mounts)}')
@@ -401,6 +474,21 @@ class BackupManager:
                     entries.append({'mount':m,'archive':None,'kind':'external'})
                 else:
                     entries.append(self.copy_mount(job,work,i,m,me,data_mount))
+            from .projects import project_name
+            source_files=None
+            source_project_members=None
+            stack=project_name(source)
+            if stack:
+                from .project_source import capture
+                self._update(job,58,'Copying original Compose source files')
+                # Count actual stack members, not just running members. Only
+                # a verified one-member source stack can receive an independent
+                # generated Compose management file during single restore.
+                source_project_members=sum(project_name(c)==stack for c in self.engine.containers())
+                source_files,source_warnings=capture(self,job,[source],[(source,me,data_mount,mounts,warnings,conflicts)],work)
+                job['warnings'].extend(source_warnings)
+            if job.get('source_expected') and not source_files:
+                raise BackupError('Compose source preview was available, but capture failed. No incomplete container archive was published.')
             self._update(job,60,'Restarting source (if required)')
             self._restart(job)
             self._update(job,65,'Exporting image and all layers')
@@ -411,6 +499,7 @@ class BackupManager:
             from .restore_archive import validate_image,RestoreError
             try:
                 identity=validate_image(work/'images'/'image.tar',tag,image_id)
+                self.verify_snapshot_metadata(snapshot,identity)
             except RestoreError as exc:
                 raise BackupError(str(exc)) from exc
             self._cleanup_snapshot(job)
@@ -421,23 +510,28 @@ class BackupManager:
                       'backup_id':jid,'mode':job['mode'],'container_id':source['Id'],'container_name':source_name(source),
                       'image':{'tag':tag,'id':image_id,'config_digest':identity['config_digest'],'archive':'images/image.tar'},'mounts':entries,
                       'files':checks,'warnings':job['warnings'],'source_docker':self.engine.version(),'source_engine':source_engine}
+            if source_files:
+                manifest.update(format_version=3,source_files=source_files,
+                                source_project_members=source_project_members)
+                job['source_files_included']=True
             write_json(work/'manifest.json',manifest)
             self._update(job,90,'Compressing and finalizing archive')
             with os.fdopen(os.open(part,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600),'wb') as raw:
-                with gzip.GzipFile(fileobj=GuardedWriter(raw,self.root),mode='wb',compresslevel=3,mtime=0) as compressed:
-                    with tarfile.open(fileobj=compressed,mode='w|',format=tarfile.PAX_FORMAT) as archive:
-                        archive.add(work/'manifest.json',arcname='manifest.json',recursive=False)
-                        for p in files:
-                            archive.add(p,arcname=p.relative_to(work).as_posix(),recursive=False)
+                from .archive_crypto import archive_output
+                with archive_output(raw,self.root,password,self.archive_metadata(job)) as output:
+                    with gzip.GzipFile(fileobj=output,mode='wb',compresslevel=3,mtime=0) as compressed:
+                        with tarfile.open(fileobj=compressed,mode='w|',format=tarfile.PAX_FORMAT) as archive:
+                            archive.add(work/'manifest.json',arcname='manifest.json',recursive=False)
+                            for p in files:
+                                archive.add(p,arcname=p.relative_to(work).as_posix(),recursive=False)
                 raw.flush(); os.fsync(raw.fileno())
             size=part.stat().st_size; digest=sha256(part)
             os.replace(part,final)
-            job.update(status='completed',stage='Completed',progress=100,size=size,sha256=digest,finished_at=now())
+            job.update(status='completed',stage='Completed',progress=100,size=size,sha256=digest,finished_at=now(),encrypted=bool(password))
             self._write(job)
-            shutil.rmtree(work,ignore_errors=True)
+            self._discard_work(jid)
         except Exception as exc:
-            LOG.exception('Backup %s failed',jid)
-            job.update(status='failed',stage='Failed',error=str(exc) if isinstance(exc,(BackupError,DockerError,StorageFull)) else 'Backup failed. Check CBU logs and storage space.',finished_at=now())
+            self._record_failed(job,exc,(BackupError,DockerError,StorageFull),'Backup failed. Check CBU logs and storage space.')
             if self._recover(job):
                 self._discard_files(jid)
             self._write(job)
@@ -445,7 +539,7 @@ class BackupManager:
     def download(self, jid):
         with self.lock:
             job=self._read(jid)
-            path=self.archives/(jid+'.cbu')
+            path=self.archive_path(job)
             if job['status']!='completed' or not path.is_file():
                 raise BackupError('Completed backup archive is not available.')
             return path,job['filename']
@@ -455,6 +549,76 @@ class BackupManager:
             path,name=self.download(jid)
             self.download_leases[jid]=self.download_leases.get(jid,0)+1
             return path,name
+
+    def require_protected(self,path):
+        from .archive_crypto import is_encrypted
+        if not is_encrypted(path):
+            raise BackupError('Legacy archive is not encrypted. Use Encrypt copy in Backups before downloading or copying to remote storage.')
+
+    def claim_protected_download(self,jid):
+        path,name=self.claim_download(jid)
+        try:
+            self.require_protected(path)
+        except Exception:
+            self.release_download(jid)
+            raise
+        return path,name
+
+    def protect(self,jid):
+        """Create a separately tracked encrypted copy; never rewrite the source."""
+        from .archive_crypto import is_encrypted
+        with self.lock:
+            if not self.archive_password:raise BackupError('Archive encryption is not configured.')
+            if self.worker and self.worker.is_alive() or any(j['status'] in ACTIVE or j.get('restart_ids') or j.get('restart_needed') or j.get('helper') or j.get('snapshot') for j in self._all()):
+                raise BackupError('A backup or recovery is already in progress.')
+            source=self._read(jid)
+            path,name=self.download(jid)
+            if is_encrypted(path):raise BackupError('This archive is already encrypted.')
+            if not source.get('sha256'):raise BackupError('Legacy archive has no recorded checksum.')
+            new_id=uuid.uuid4().hex
+            stem=Path(name).stem[:125]
+            ext='.cbp' if name.lower().endswith('.cbp') else '.cbu'
+            job={k:source.get(k) for k in ('kind','member_count','container_id','container_name','mode','source_files_included')}
+            job.update(id=new_id,filename=f'{stem}-protected-{new_id[:8]}{ext}',status='queued',stage='Queued for encryption',
+                       progress=0,created_at=now(),warnings=list(source.get('warnings') or [])+['Encrypted copy of an existing backup; original archive retained.'],error=None)
+            self.claim_download(jid)
+            try:
+                self._write(job)
+                self.worker=threading.Thread(target=self._protect,args=(job,jid,path,source['sha256']),daemon=True,name='cbu-protect')
+                self.worker.start()
+            except Exception:
+                self.release_download(jid)
+                self._path(new_id).unlink(missing_ok=True)
+                raise
+            return self.public(job)
+
+    def _protect(self,job,source_id,path,expected_digest):
+        from .archive_crypto import archive_output
+        jid=job['id'];part=self.archives/(jid+'.part');final=self.named_archive_path(job)
+        try:
+            self._update(job,5,'Verifying and encrypting legacy archive')
+            digest=hashlib.sha256();total=path.stat().st_size;done=0;last=5
+            with path.open('rb') as src, os.fdopen(os.open(part,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600),'wb') as raw:
+                with archive_output(raw,self.root,self.archive_password,self.archive_metadata(job)) as out:
+                    while chunk:=src.read(1024*1024):
+                        digest.update(chunk);out.write(chunk);done+=len(chunk)
+                        progress=min(90,5+int(85*done/max(1,total)))
+                        if progress>=last+5:
+                            self._update(job,progress,'Verifying and encrypting legacy archive');last=progress
+                    if digest.hexdigest()!=expected_digest:
+                        raise BackupError('Legacy archive checksum mismatch. The original archive was not modified.')
+                raw.flush();os.fsync(raw.fileno())
+            size=part.stat().st_size;checksum=sha256(part)
+            os.replace(part,final)
+            job.update(status='completed',stage='Completed',progress=100,finished_at=now(),size=size,sha256=checksum,encrypted=True)
+            self._write(job)
+        except Exception as exc:
+            LOG.warning('Archive protection failed for %s (%s)',jid,type(exc).__name__)
+            self._discard_files(jid)
+            job.update(status='failed',stage='Failed',finished_at=now(),error=str(exc) if isinstance(exc,(BackupError,StorageFull)) else 'Archive encryption failed. Check CBU storage space and permissions.')
+            self._write(job)
+        finally:
+            self.release_download(source_id)
 
     def release_download(self,jid):
         with self.lock:
@@ -470,10 +634,10 @@ class BackupManager:
             if job['status'] not in TERMINAL or any(job.get(k) for k in ('restart_ids','restart_needed','helper','snapshot')):
                 raise BackupError('Finish backup or recovery before deleting this record.')
             try:
-                if (self.work/jid).exists():
-                    shutil.rmtree(self.work/jid)
+                self._discard_work(jid)
                 (self.archives/(jid+'.part')).unlink(missing_ok=True)
                 (self.archives/(jid+'.cbu')).unlink(missing_ok=True)
+                if job.get('filename'):self.named_archive_path(job).unlink(missing_ok=True)
                 self._path(jid).unlink()
             except OSError as exc:
                 raise BackupError('Could not delete the backup files. Check storage permissions.') from exc

@@ -88,6 +88,7 @@ class Engine:
         if name in self.instances:return self.instances[name]
         raise DockerNotFound('missing')
     def inspect_image(self,tag):
+        if tag==self.me['Image']:return {'Id':tag}
         if tag not in self.images:raise DockerNotFound('missing')
         return self.images[tag]
     def load_image(self,path):self.images[TAG]={'Id':IMAGE}
@@ -299,3 +300,49 @@ def test_separate_bind_storage(tmp_path, monkeypatch):
     restored=Path(e.created['HostConfig']['Mounts'][1]['Source'])
     assert restored.is_relative_to(r.binds)
     assert restored.read_text()=='bind fixture'
+
+
+def test_missing_cbu_image_blocks_restore_before_creating_resources(prepared,monkeypatch):
+    from cbu.docker_api import DockerError
+    r,e,iid=prepared
+    old=e.inspect_image
+    def inspect(ref):
+        if ref==e.me['Image']:raise DockerNotFound('missing')
+        return old(ref)
+    monkeypatch.setattr(e,'inspect_image',inspect)
+    with pytest.raises(DockerError,match='recreate the CBU container'):
+        r.plan(iid)
+    assert not e.helpers and e.created is None
+
+
+@pytest.mark.parametrize("source_stack",["","old"])
+def test_standalone_restore_creates_compose_project(tmp_path,monkeypatch,source_stack):
+    from cbu import project_files as pf
+    dest=tmp_path/'management';dest.mkdir()
+    monkeypatch.setattr(pf,'DEST',dest)
+    monkeypatch.setenv('CBU_RESTORED_PROJECTS_HOST_DIR','/export')
+    e=Engine(tmp_path);r=RestoreManager(e,tmp_path,'self');r.initialize()
+    archive=tmp_path/'standalone.cbu';make_archive(archive,stack=source_stack)
+    iid=r.ingest(archive,archive.name)['id']
+    p=r.plan(iid)
+    assert p['original_stack']==source_stack and not p['source_files']
+    if source_stack:
+        assert not p['source_export']['management_available']
+        assert r.plan(iid,options(p)|{'generate_compose':True})['errors']
+    else:assert p['source_export']['management_available'] and p['source_export']['management_enabled']
+    payload=options(p)|{'stack_name':'','generate_compose':True,'source_folder':'custom-folder'}
+    assert not r.plan(iid,payload)['errors']
+    r.start(iid,payload,True);r.worker.join(10)
+    job=r.list()['jobs'][0];assert job['status']=='completed',job
+    source=job['resources']['project_files']
+    assert source['management_status']=='completed'
+    assert source['management_file']=='/export/custom-folder/compose.yaml'
+    assert source['project_name']==p['name']
+    doc=json.loads((dest/'custom-folder'/'compose.yaml').read_text())
+    assert doc['name']==p['name'] and doc['services'][p['name']]['container_name']==p['name']
+    assert e.created['Labels']['com.docker.compose.project']==p['name']
+    assert e.created['Labels']['com.docker.compose.service']==p['name']
+    assert e.created['Labels']['com.docker.compose.project.config_files']==source['management_file']
+    assert all(v['external'] for v in doc['volumes'].values())
+    assert all(v['external'] for v in doc['networks'].values())
+    assert 'confidential' not in str(job)

@@ -64,3 +64,53 @@ def test_backup_requests_and_image_stream(monkeypatch):
     assert req[1][0]=='GET' and parse_qs(urlsplit(req[1][1]).query)=={'names':['cbu-snapshot:abc']}
     assert req[2][1]=='/v1.48/containers/source/stop?t=90'
     assert req[3][1]=='/v1.48/containers/source/start'
+
+
+def test_not_found_does_not_disclose_daemon_body_or_query(monkeypatch):
+    from cbu import docker_api
+    class Response:
+        status=404
+        def read(self,*args):
+            raise AssertionError('Do not read untrusted error bodies')
+    class Connection:
+        def __init__(self,*args,**kwargs):pass
+        def request(self,*args,**kwargs):pass
+        def getresponse(self):return Response()
+        def close(self):pass
+    engine=DockerEngine('/mock.sock')
+    monkeypatch.setattr(docker_api,'UnixConnection',Connection)
+    monkeypatch.setattr(engine,'version',lambda:{'ApiVersion':'1.48'})
+    with pytest.raises(docker_api.DockerNotFound,match=r'GET /v1.48/images/missing/json returned HTTP 404'):
+        engine.inspect_image('missing')
+    with pytest.raises(docker_api.DockerNotFound) as error:
+        engine.request('POST','/containers/create?secret=do-not-log',body={'Env':['PASSWORD=do-not-log']})
+    assert 'POST /containers/create returned HTTP 404' in str(error.value)
+    assert 'do-not-log' not in str(error.value)
+
+
+def test_helper_image_fallback_is_identity_checked():
+    from cbu.docker_api import helper_image_reference,create_cbu_helper,DockerError,DockerNotFound
+    running={'Image':'sha256:original','Config':{'Image':'cbu:latest'}}
+    class Engine:
+        tag_id='sha256:original'
+        created_id='sha256:original'
+        removed=[]
+        def inspect_image(self,ref):
+            if ref=='sha256:original':raise DockerNotFound('missing')
+            assert ref=='cbu:latest'
+            return {'Id':self.tag_id}
+        def create_helper(self,name,config):
+            assert config['Image']=='cbu:latest'
+            return name
+        def inspect_container(self,cid):return {'Image':self.created_id}
+        def remove_helper(self,cid):self.removed.append(cid)
+    engine=Engine()
+    assert helper_image_reference(engine,running)=='cbu:latest'
+    assert create_cbu_helper(engine,'helper',{},running)=='helper'
+    engine.created_id='sha256:moved'
+    with pytest.raises(DockerError,match='image changed'):
+        create_cbu_helper(engine,'raced-helper',{},running)
+    assert engine.removed==['raced-helper']
+    engine.tag_id='sha256:new'
+    with pytest.raises(DockerError,match='recreate the CBU container'):
+        helper_image_reference(engine,running)

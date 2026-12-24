@@ -8,7 +8,6 @@ import copy
 import gzip
 import hashlib
 import json
-import logging
 import os
 import re
 import shutil
@@ -23,7 +22,6 @@ from .docker_api import DockerError,DockerNotFound
 from .restore_archive import RestoreError, stage_archive, read_json, validate_image, META_LIMIT, HEX
 from .storage import GuardedWriter, ensure_space, StorageFull
 
-LOG=logging.getLogger(__name__)
 PROJECT_LIMIT=64
 PROJECT_NAME=re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$')
 MEMBER_PATH=re.compile(r'^members/([0-9]{3})\.cbu$')
@@ -215,14 +213,17 @@ def backup_plan(manager,name):
     if not errors and any(pid_reference(c) is not None for c in sources):
         warnings.append('Shared PID namespaces are preserved within the project. Running PID owners receive SIGCONT after their users stop, before graceful shutdown.')
     warnings.append('All running project containers are stopped together for a consistent backup, then restarted in dependency order. External host writers are not detected.')
-    warnings.append('Only deployed containers and attached resources are captured; original Compose YAML, .env files and undeployed services are not included.')
+    from .project_source import preview
+    source_preview=preview(manager,sources,raw)
+    if source_preview['warning']:warnings.append(source_preview['warning'])
     ensure_space(manager.root)
     return {'name':name,'members':[{'id':c['Id'],'name':source_name(c),'service':service_name(c),'running':bool(c['State'].get('Running'))} for c in sources],
             'startup_order':[source_name(sources[i]) for i in order],'errors':list(dict.fromkeys(errors)),'warnings':list(dict.fromkeys(warnings)),
-            'free_bytes':shutil.disk_usage(manager.root).free},raw,order
+            'free_bytes':shutil.disk_usage(manager.root).free,'source_files':source_preview},raw,order
 
 
-def start_backup(manager,name,confirmed,schedule=None):
+def start_backup(manager,name,confirmed,schedule=None,archive_password=None):
+    password=manager.encryption_password(archive_password)
     if not confirmed:raise BackupError('Confirm coordinated project shutdown before backup.')
     with manager.lock:
         if (manager.worker and manager.worker.is_alive()) or any(j['status'] in ACTIVE or j.get('restart_needed') or j.get('restart_ids') or j.get('helper') or j.get('snapshot') for j in manager._all()):
@@ -234,20 +235,22 @@ def start_backup(manager,name,confirmed,schedule=None):
         job={'id':jid,'kind':'project','container_id':None,'container_name':name,'member_count':len(plan['members']),
              'mode':'consistent','status':'queued','progress':0,'stage':'Queued','created_at':now(),
              'filename':f'{safe}-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{jid[:8]}.cbp',
-             'warnings':plan['warnings'],'restart_ids':[],'restart_needed':False,'helper':None,'snapshot':None,'error':None}
+             'warnings':plan['warnings'],'source_expected':bool(plan['source_files']['available']),'restart_ids':[],'restart_needed':False,'helper':None,'snapshot':None,'error':None}
         if schedule:job.update(schedule)
         manager._write(job)
-        manager.worker=threading.Thread(target=run_backup,args=(manager,job,[m['id'] for m in plan['members']]),daemon=True,name='cbu-project-backup')
+        manager.worker=threading.Thread(target=run_backup,args=(manager,job,[m['id'] for m in plan['members']],password),daemon=True,name='cbu-project-backup')
         manager.worker.start()
         return manager.public(job)
 
 
-def pack(path,root,manifest,files,storage):
+def pack(path,root,manifest,files,storage,password=None,metadata=None):
     with os.fdopen(os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600),'wb') as raw:
-        with gzip.GzipFile(fileobj=GuardedWriter(raw,storage),mode='wb',compresslevel=3,mtime=0) as compressed:
-            with tarfile.open(fileobj=compressed,mode='w|',format=tarfile.PAX_FORMAT) as archive:
-                archive.add(manifest,arcname='manifest.json',recursive=False)
-                for f in files:archive.add(f,arcname=f.relative_to(root).as_posix(),recursive=False)
+        from .archive_crypto import archive_output
+        with archive_output(raw,storage,password,metadata) as output:
+            with gzip.GzipFile(fileobj=output,mode='wb',compresslevel=3,mtime=0) as compressed:
+                with tarfile.open(fileobj=compressed,mode='w|',format=tarfile.PAX_FORMAT) as archive:
+                    archive.add(manifest,arcname='manifest.json',recursive=False)
+                    for f in files:archive.add(f,arcname=f.relative_to(root).as_posix(),recursive=False)
         raw.flush();os.fsync(raw.fileno())
 
 
@@ -313,12 +316,14 @@ def verify_stopped_member(manager,source,mounts,expected,marker):
 
 
 
-def run_backup(manager,job,expected):
-    jid=job['id'];work=manager.work/jid;part=manager.archives/(jid+'.part')
+def run_backup(manager,job,expected,password=None):
+    jid=job['id'];work=manager.project_work/jid;part=manager.archives/(jid+'.part')
     try:
         manager._update(job,2,'Checking project')
         plan,raw,order=backup_plan(manager,job['container_name'])
         if plan['errors']:raise BackupError('; '.join(plan['errors']))
+        if job.get('source_expected') and not plan['source_files']['available']:
+            raise BackupError('Compose source files became unavailable after preflight. Refresh the project before retrying.')
         if set(expected)!={r[0]['Id'] for r in raw}:raise BackupError('Project membership changed before backup.')
         work.mkdir(mode=0o700);(work/'members').mkdir(mode=0o700)
         sources=[item[0] for item in raw]
@@ -350,25 +355,39 @@ def run_backup(manager,job,expected):
         cache={};members=[]
         for index in order:
             source,me,dm,mounts,warn=raw[index]
+            progress=10+int(75*len(members)/len(raw));name=source_name(source)
+            manager._update(job,progress,'Verifying stopped member: '+name)
             verify_stopped_member(manager,source,mounts,set(expected),stopped_markers[source['Id']])
-            manager._update(job,10+int(75*len(members)/len(raw)),'Capturing '+source_name(source))
+            manager._update(job,progress,'Capturing '+name)
             stage=work/'capture'/str(index).zfill(3);stage.mkdir(mode=0o700,parents=True)
             write_json(stage/'container.json',source)
+            manager._update(job,progress,'Reading original image: '+name)
             write_json(stage/'image-original.json',manager.engine.inspect_image(source['Image']))
-            networks={n:manager.engine.inspect_network(e.get('NetworkID') or n) for n,e in (source.get('NetworkSettings',{}).get('Networks') or {}).items()}
+            networks={}
+            for n,e in (source.get('NetworkSettings',{}).get('Networks') or {}).items():
+                manager._update(job,progress,'Reading network '+n+': '+name)
+                networks[n]=manager.engine.inspect_network(e.get('NetworkID') or n)
             write_json(stage/'networks.json',networks)
-            volumes={m['Name']:manager.engine.inspect_volume(m['Name']) for m in mounts if m['Type']=='volume'}
+            volumes={}
+            for m in mounts:
+                if m['Type']=='volume':
+                    manager._update(job,progress,'Reading volume '+m['Name']+': '+name)
+                    volumes[m['Name']]=manager.engine.inspect_volume(m['Name'])
             write_json(stage/'volumes.json',volumes)
             member_id=uuid.uuid4().hex;tag='cbu-snapshot:'+member_id
             job['snapshot']=tag;manager._write(job)
+            manager._update(job,progress,'Creating image snapshot: '+name)
             image_id=manager.engine.commit_container(source['Id'],tag,pause=False)
-            write_json(stage/'image-snapshot.json',manager.engine.inspect_image(image_id))
+            manager._update(job,progress,'Inspecting image snapshot: '+name)
+            snapshot=manager.snapshot_metadata(tag,image_id)
+            write_json(stage/'image-snapshot.json',snapshot)
             entries=[]
             for i,m in enumerate(mounts):
                 if external_mount(m):
                     entries.append({'mount':m,'kind':'external','archive':None});continue
                 key=mount_key(m)
                 if key not in cache:
+                    manager._update(job,progress,f'Copying mount {i+1} of {len(mounts)}: '+name)
                     entry=manager.copy_mount(job,stage,i,m,me,dm)
                     cache[key]=(entry['kind'],stage/entry['archive'] if entry['archive'] else None)
                 else:
@@ -380,10 +399,12 @@ def run_backup(manager,job,expected):
                         entry={'mount':m,'kind':kind,'archive':(dest/'data.tar').relative_to(stage).as_posix()}
                     else:entry={'mount':m,'kind':'external','archive':None}
                 entries.append(entry)
+            manager._update(job,progress,'Exporting image and layers: '+name)
             (stage/'images').mkdir(mode=0o700)
             with os.fdopen(os.open(stage/'images/image.tar',os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600),'wb') as out:
                 manager.engine.save_image(tag,GuardedWriter(out,manager.root))
             identity=validate_image(stage/'images/image.tar',tag,image_id)
+            manager.verify_snapshot_metadata(snapshot,identity)
             manager._cleanup_snapshot(job)
             files=sorted(p for p in stage.rglob('*') if p.is_file())
             checks={p.relative_to(stage).as_posix():{'size':p.stat().st_size,'sha256':sha256(p)} for p in files}
@@ -393,6 +414,7 @@ def run_backup(manager,job,expected):
                       'files':checks,'source_docker':manager.engine.version(),'source_engine':source_engine}
             write_json(stage/'manifest.json',manifest)
             member_path=work/'members'/(str(index).zfill(3)+'.cbu')
+            manager._update(job,progress,'Packing member: '+name)
             pack(member_path,stage,stage/'manifest.json',files,manager.root)
             # Retain only mount cache data until all members are captured.
             shutil.rmtree(stage/'images')
@@ -400,24 +422,33 @@ def run_backup(manager,job,expected):
                             'size':member_path.stat().st_size,'sha256':sha256(member_path)})
         # Recheck every member after all data is captured, before publishing a
         # consistent archive or intentionally restarting any source.
+        manager._update(job,85,'Verifying captured project')
         verify_project_membership(manager,job['container_name'],expected)
         for source,_,_,mounts,_ in raw:
             verify_stopped_member(manager,source,mounts,set(expected),stopped_markers[source['Id']])
+        from .project_source import capture
+        manager._update(job,85,'Capturing Compose project files')
+        source_files,source_warnings=capture(manager,job,sources,raw,work)
+        if (job.get('source_expected') or plan['source_files']['available']) and not source_files:
+            raise BackupError('Compose source preview was available, but capture failed. No incomplete project archive was published. '+('; '.join(source_warnings)))
+        job['warnings'].extend(source_warnings)
         manager._update(job,86,'Restarting original project')
         manager._restart(job)
         shutil.rmtree(work/'capture')
         meta={'format':'CBU-PROJECT','format_version':1,'cbu_version':__version__,'project_name':job['container_name'],
               'created_at':job['created_at'],'mode':'consistent','members':sorted(members,key=lambda m:m['index']),'warnings':job['warnings']}
+        if source_files:meta['format_version']=2;meta['source_files']=source_files
         write_json(work/'manifest.json',meta)
         manager._update(job,93,'Finalizing project archive')
-        pack(part,work,work/'manifest.json',[work/m['path'] for m in meta['members']],manager.root)
+        bundle_files=[work/m['path'] for m in meta['members']]
+        if source_files:bundle_files.append(work/source_files['path'])
+        pack(part,work,work/'manifest.json',bundle_files,manager.root,password,manager.archive_metadata(job))
         digest=sha256(part);size=part.stat().st_size
-        os.replace(part,manager.archives/(jid+'.cbu'))
-        job.update(status='completed',progress=100,stage='Completed',finished_at=now(),size=size,sha256=digest);manager._write(job)
-        shutil.rmtree(work,ignore_errors=True)
+        os.replace(part,manager.named_archive_path(job))
+        job.update(status='completed',progress=100,stage='Completed',finished_at=now(),size=size,sha256=digest,encrypted=bool(password));manager._write(job)
+        manager._discard_work(jid)
     except Exception as exc:
-        LOG.exception('Project backup failed: %s',jid)
-        job.update(status='failed',stage='Failed',finished_at=now(),error=str(exc) if isinstance(exc,(BackupError,RestoreError,DockerError,StorageFull)) else 'Project backup failed. Check CBU logs.')
+        manager._record_failed(job,exc,(BackupError,RestoreError,DockerError,StorageFull),'Project backup failed. Check CBU logs.')
         if manager._recover(job):manager._discard_files(jid)
         manager._write(job)
 
@@ -437,7 +468,7 @@ def stage_project(path,root):
                 if manifest is None:
                     if m.name!='manifest.json' or m.size>META_LIMIT:raise RestoreError('Missing project manifest.')
                     manifest=json.load(archive.extractfile(m))
-                    if not isinstance(manifest,dict) or manifest.get('format')!='CBU-PROJECT' or manifest.get('format_version')!=1:
+                    if not isinstance(manifest,dict) or manifest.get('format')!='CBU-PROJECT' or manifest.get('format_version') not in (1,2):
                         raise RestoreError('Unsupported project archive format.')
                     if not isinstance(manifest.get('project_name'),str) or not PROJECT_NAME.fullmatch(manifest['project_name']):
                         raise RestoreError('Invalid project name.')
@@ -448,6 +479,11 @@ def stage_project(path,root):
                         if entry.get('index')!=i or entry.get('path')!=expected or type(entry.get('size')) is not int or entry['size']<=0 or not isinstance(entry.get('sha256'),str) or not HEX.fullmatch(entry['sha256']):
                             raise RestoreError('Invalid project member manifest.')
                         mapping[expected]=entry
+                    if manifest['format_version']==2:
+                        from .project_files import validate_entry,BUNDLE
+                        validate_entry(manifest.get('source_files'))
+                        mapping[BUNDLE]=manifest['source_files']
+                    elif 'source_files' in manifest:raise RestoreError('Unexpected Compose source archive metadata.')
                     continue
                 entry=mapping.get(m.name)
                 if not entry or m.size!=entry['size']:raise RestoreError('Unexpected project archive member.')
@@ -457,7 +493,11 @@ def stage_project(path,root):
                     writer=GuardedWriter(out,root);f=archive.extractfile(m)
                     while chunk:=f.read(1024*1024):digest.update(chunk);writer.write(chunk)
                 if temp.stat().st_size!=m.size or digest.hexdigest()!=entry['sha256']:raise RestoreError('Project member checksum mismatch.')
-                stage_archive(temp,member_root(root,entry['index']));temp.unlink()
+                if m.name=='project-files.tar':
+                    from .project_files import inspect_bundle
+                    inspect_bundle(temp,entry);os.replace(temp,root/m.name)
+                else:
+                    stage_archive(temp,member_root(root,entry['index']));temp.unlink()
         if manifest is None or seen-{'manifest.json'}!=set(mapping):raise RestoreError('Incomplete project archive.')
         sources=[];ids=set();names=set();tags=set();shared={};network_defs={}
         for m in manifest['members']:

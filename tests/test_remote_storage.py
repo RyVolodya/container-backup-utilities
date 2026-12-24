@@ -82,7 +82,8 @@ def test_verification_failure_retry_and_restart(tmp_path):
     assert b.download(j['id'])[0].is_file() and not repo.objects
     repo.corrupt=False;m.queue_upload(j['id'],sid);m.tick()
     assert b._read(j['id'])['remote_status']=='completed'
-    # Simulate restart after marker commit, but before recording success.
+    # Simulate restart after a legacy marker commit, but before recording success.
+    marker_key='cbu-'+j['id']+'.json';old_marker=json.loads(repo.objects[marker_key]);old_marker.pop('encrypted',None);repo.objects[marker_key]=json.dumps(old_marker).encode()
     j=b._read(j['id']);j['remote_status']='running';b._write(j)
     restarted=RemoteManager(b,r,m.import_guard,tmp_path,connector=m.connector);restarted.initialize(False)
     restarted.tick();assert b._read(j['id'])['remote_status']=='completed'
@@ -92,8 +93,10 @@ def test_verification_failure_retry_and_restart(tmp_path):
     assert restarted.listing()['imports'][0]['status']=='failed'
     assert not r.list()['imports']
 
-def test_scheduled_remote_retention_and_failed_copy(tmp_path):
+@pytest.mark.parametrize('encrypted',[False,True])
+def test_scheduled_remote_retention_and_failed_copy(tmp_path,encrypted):
     m,b,r,repo,sid=setup(tmp_path)
+    if encrypted:b.archive_password='fixture-scheduled-archive-password'
     clock=Clock();s=ScheduleManager(b.engine,b,r,threading.Lock(),m.import_guard,tmp_path,clock=clock,remotes=m)
     s.initialize(False);schedule=s.create(options(enabled=False,remote_storage_id=sid,keep=1))
     manual=backup(b,'container',m.metadata(sid));m.tick()
@@ -112,12 +115,15 @@ def test_scheduled_remote_retention_and_failed_copy(tmp_path):
     assert {a['id'] for a in m.list_archives(sid)['items']}=={manual['id'],second['id']}
     assert {j['id'] for j in b.list()['items']}=={manual['id'],failed['id'],second['id']}
 
-def test_other_installation_never_pruned(tmp_path):
+@pytest.mark.parametrize('encrypted',[False,True])
+def test_other_installation_never_pruned(tmp_path,encrypted):
     m,b,r,repo,sid=setup(tmp_path)
+    if encrypted:b.archive_password='fixture-scheduled-archive-password'
     schedule_id='a'*32
     j=backup(b,'container',m.metadata(sid,1)|{'schedule_id':schedule_id,'schedule_run_id':'b'*32});m.tick()
     otherdir=tmp_path/'other';otherdir.mkdir()
     other,ob,_,_,other_sid=setup(otherdir,repo=repo)
+    if encrypted:ob.archive_password='another-fixture-archive-password'
     k=backup(ob,'container',other.metadata(other_sid,1)|{'schedule_id':schedule_id,'schedule_run_id':'c'*32})
     other.tick()
     assert {a['id'] for a in other.list_archives(other_sid)['items']}=={j['id'],k['id']}
@@ -530,14 +536,16 @@ s.start()
         local=tmp_path/'local';local.mkdir()
         manager,b,r,_,_=setup(local)
         manager.connector=repository
+        b.archive_password="smb-fixture-archive-password"
         profile=manager.create(c);sid=profile['id']
         info=manager.test(sid)
         assert info['status']=='ok' and info['smb']['dialect'].startswith('2.')
         j=backup(b,'container',manager.metadata(sid))
         manager.tick()
         assert b._read(j['id'])['remote_status']=='completed',b._read(j['id'])
-        assert manager.list_archives(sid)['items'][0]['sha256']==j['sha256']
-        manager.queue_import(sid,j['id']);manager.tick()
+        assert manager.list_archives(sid)['items'][0]['filename']==j['filename']
+        assert [f.name for f in root.iterdir()]==[j['filename']]
+        manager.queue_import(sid,j['id'],b.archive_password);manager.tick()
         assert manager.listing()['imports'][0]['status']=='completed',manager.listing()
         manager.delete_archive(sid,j['id'],True)
         assert not manager.list_archives(sid)['items']
@@ -603,3 +611,46 @@ def test_remote_history_deletion_preserves_archives_and_retry(tmp_path):
     assert not restarted.listing()['imports'] and not restarted.listing()['uploads']
     assert r.list()['imports'][0]['id']==imported['import_id']
     assert m.list_archives(sid)['items'][0]['id']==j['id']
+
+def test_legacy_project_remote_copy_protection(tmp_path):
+    """Pending plaintext jobs from earlier releases must not upload after upgrade."""
+    from cbu.archive_crypto import is_encrypted
+    m,b,r,repo,sid=setup(tmp_path,'project')
+    old=backup(b,'project',m.metadata(sid))
+    path,_=b.download(old['id']);original=path.read_bytes()
+    b.archive_password='fixture-archive-password-1234'
+    r.archive_password=b.archive_password
+    m.tick()
+    assert b._read(old['id'])['remote_status']=='failed'
+    assert 'Encrypt copy' in b._read(old['id'])['remote_error']
+    assert not repo.objects
+    with pytest.raises(BackupError,match='Encrypt copy'):m.queue_upload(old['id'],sid)
+    b.protect(old['id']);new=wait(b)
+    assert new['status']=='completed' and new['kind']=='project' and new['filename'].endswith('.cbp')
+    assert path.read_bytes()==original and is_encrypted(b.download(new['id'])[0])
+    m.queue_upload(new['id'],sid);m.tick()
+    assert b._read(new['id'])['remote_status']=='completed'
+    listing=m.list_archives(sid)['items'];assert len(listing)==1 and listing[0]['encrypted']
+    assert listing[0]['id']==new['id']
+    other_dir=tmp_path/'other';other_dir.mkdir()
+    other,_,restores,_,other_sid=setup(other_dir,'project',repo)
+    restores.archive_password='different-target-password'
+    other.queue_import(other_sid,new['id'],b.archive_password);other.tick()
+    imported=other.listing()['imports'][0]
+    assert imported['status']=='completed',imported
+    assert restores.list()['imports'][0]['kind']=='project'
+    assert restores.list()['imports'][0]['archive_sha256']==new['sha256']
+    assert b.archive_password not in str(other.listing())
+
+
+def test_local_failure_does_not_attempt_remote_copy(tmp_path):
+    m,b,r,repo,sid=setup(tmp_path,'project')
+    b.engine.fail_mount=True
+    projects.start_backup(b,'demo',True,schedule=m.metadata(sid))
+    j=wait(b)
+    assert j['status']=='failed' and j['failed_stage'].startswith('Copying mount')
+    m.tick();j=b._read(j['id'])
+    assert j['remote_status']=='failed'
+    assert 'not attempted because the local backup failed' in j['remote_error']
+    assert j['remote_finished_at'] and not repo.objects
+    assert not list(b.archives.iterdir())

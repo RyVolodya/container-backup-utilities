@@ -5,10 +5,11 @@ import time
 import uuid
 from .backup import now
 from .docker_api import DockerError
-from .restore import valid_name,suggest
+from .restore import valid_name,suggest,public_restore_plan
 from .restore_archive import RestoreError,read_json
 from .projects import occupied_project_names,member_root,ordered,pid_targets,service_name,source_name
 from .storage import StorageFull
+from .compose_management import eligibility,layout_plan,prepare_layout
 
 LOG=logging.getLogger(__name__)
 
@@ -56,14 +57,21 @@ def plan_project(manager,iid,options=None):
                 else:warnings.append('Optional dependency will not be started: '+target['name'])
             if target['start'] and dep['condition']=='service_healthy' and not (src.get('Config',{}).get('Healthcheck') or {}).get('Test'):
                 errors.append(target['name']+': service_healthy requires an archived healthcheck.')
-    warnings.append('Project services are recreated as a CBU-managed group with Compose project/service labels and original service DNS aliases. Portainer can discover the group as an external stack; original Compose YAML is not available. Do not redeploy with Compose without reviewing the configuration.')
+    entry=manifest.get('source_files')
+    management_error=eligibility({'name':name,'members':list(plans.values())})
+    source_export=layout_plan(options,entry,name,name,management_error,warnings,errors)
+    warnings.append('Project services are recreated as a CBU-managed group with Compose labels and service DNS aliases. Original Compose files are retained unchanged.')
     warnings.append('New isolated networks and new volumes protect existing projects. External services, physical LAN addresses and application-level dependencies need review.')
     return {'id':iid,'kind':'project','name':name,'original_name':original,'members':[plans[i] for i in order],
-            'warnings':list(dict.fromkeys(warnings)),'errors':list(dict.fromkeys(errors))}
+            'warnings':list(dict.fromkeys(warnings)),'errors':list(dict.fromkeys(errors)),'source_files':entry,'source_export':source_export}
 
 
 def public_plan(value):
-    return {**value,'members':[{k:v for k,v in p.items() if k!='network_definitions'} for p in value['members']]}
+    result={k:value[k] for k in ('id','kind','name','original_name','warnings','errors','source_export') if k in value}
+    result['members']=[public_restore_plan(p) for p in value['members']]
+    source=value.get('source_files')
+    result['source_files']={k:source[k] for k in ('path','size','sha256','file_count','compose_files') if k in source} if source else None
+    return result
 
 
 def start_project(manager,iid,options,confirmed):
@@ -112,6 +120,9 @@ def run_project(manager,job,plan):
     try:
         root=manager.import_path(job['import_id'])
         if plan['name'] in occupied_project_names(manager.engine):raise RestoreError('Project name became occupied.')
+        composition=prepare_layout(manager,job,root,plan['source_export'],
+                                   read_json(root/'manifest.json').get('source_files'),plan)
+        if composition is not None:shared['compose']=composition
         for i,p in enumerate(plan['members']):
             entry=by_index[p['index']];entry['state']='creating'
             job.update(member_offset=int(75*i/count),member_span=max(1,int(75/count)),member_label=entry['name'])
@@ -146,9 +157,21 @@ def run_project(manager,job,plan):
                 if p['start'] and not state.get('Running'):raise RestoreError(entry['name']+' stopped during project startup.')
             if entry.get('health') in ('starting','unhealthy'):
                 job['warnings'].append(entry['name']+': health is '+entry['health']+'; verify application readiness.')
+        if 'compose' in shared:
+            composition=shared['compose']
+            manager.update(job,'Writing private Compose management file',98)
+            composition.resolve_ports(job['members'])
+            composition.write()
+            job['resources']['project_files'].update(management_status='completed',
+                management_file=composition.host_file,project_name=plan['name'])
+            job['warnings'].extend(composition.warnings)
         job.update(status='completed',stage='Completed',progress=100,finished_at=now());manager.write_job(job)
     except Exception as exc:
-        LOG.exception('Project restore failed: %s',job['id'])
+        if job['resources'].get('project_files',{}).get('status')=='running':job['resources']['project_files']['status']='failed'
+        if job['resources'].get('project_files',{}).get('management_status')=='pending':
+            job['resources']['project_files']['management_status']='failed'
+            job['warnings'].append('Compose management file was not completed; manage retained containers directly.')
+        LOG.error('Project restore failed: %s (%s)',job['id'],type(exc).__name__)
         try:manager.remove_helper(job)
         except Exception:job['warnings'].append('Restore helper cleanup failed.')
         for entry in job['members']:

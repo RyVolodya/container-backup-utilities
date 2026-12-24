@@ -13,7 +13,7 @@ import tarfile
 import uuid
 from pathlib import Path
 from .backup import now,write_json,sha256,JOB_ID
-from .docker_api import DockerError,DockerNotFound
+from .docker_api import DockerError,DockerNotFound,helper_image_reference,create_cbu_helper
 from .restore_archive import RestoreError,read_json,stage_archive,validate_image
 from .storage import ensure_space,StorageFull,GuardedWriter
 from .image_names import plan_image,inspect_optional
@@ -24,6 +24,15 @@ NAME=re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$')
 BUILTIN={'bridge','host','none'}
 HOST_KEYS=set('CapAdd CapDrop Cgroup CgroupParent CgroupnsMode CpuCount CpuPercent CpuPeriod CpuQuota CpuRealtimePeriod CpuRealtimeRuntime CpuShares CpusetCpus CpusetMems NanoCpus Memory MemoryReservation MemorySwap MemorySwappiness OomKillDisable OomScoreAdj PidsLimit BlkioWeight BlkioWeightDevice BlkioDeviceReadBps BlkioDeviceWriteBps BlkioDeviceReadIOps BlkioDeviceWriteIOps DNS Dns DnsOptions DnsSearch ExtraHosts GroupAdd IpcMode PidMode UTSMode UsernsMode Privileged ReadonlyRootfs RestartPolicy Runtime SecurityOpt ShmSize Sysctls Ulimits Init LogConfig StorageOpt Devices DeviceRequests DeviceCgroupRules MaskedPaths ReadonlyPaths Isolation VolumeDriver PublishAllPorts Tmpfs ConsoleSize'.split())
 CONFIG_KEYS=set('Hostname Domainname User AttachStdin AttachStdout AttachStderr ExposedPorts Tty OpenStdin StdinOnce Env Cmd Healthcheck ArgsEscaped Volumes WorkingDir Entrypoint NetworkDisabled MacAddress OnBuild Labels StopSignal StopTimeout Shell'.split())
+
+
+def public_restore_plan(plan):
+    """Expose only the restore choices the UI needs, not internal Docker config."""
+    fields=('id','name','original_name','image','target_image','original_stack','stack_name',
+            'service','stack_plan','join_stack','join_requires_confirmation','allow_unverified_stack',
+            'stack_candidates','start','ports','mounts','networks','warnings','errors',
+            'index','dependencies','pid_target_index','source_files','source_export')
+    return {k:plan[k] for k in fields if k in plan}
 
 
 def valid_name(name):
@@ -132,6 +141,7 @@ class RestoreManager:
         self.self_reference=self_reference
         self.lock=threading.RLock()
         self.worker=None
+        self.archive_password=None
 
     def initialize(self):
         for p in (self.root,self.imports,self.jobs,self.uploads,self.binds):
@@ -149,6 +159,9 @@ class RestoreManager:
             j=read_json(p)
             if j['status'] in ('queued','running') or j.get('helper'):
                 j.update(status='failed',stage='Interrupted restore',error='CBU restarted. Check the created resources before retrying.',finished_at=now())
+                source=(j.get('resources') or {}).get('project_files')
+                if source and source.get('status')=='running':source['status']='interrupted'
+                if source and source.get('management_status')=='pending':source['management_status']='interrupted'
                 try:
                     self.remove_helper(j)
                 except Exception:
@@ -170,21 +183,63 @@ class RestoreManager:
     def upload_path(self):
         return self.uploads/(uuid.uuid4().hex+'.part')
 
-    def ingest(self,path,filename):
+    def ingest(self,path,filename,password=None):
         iid=uuid.uuid4().hex
         target=self.imports/iid
         ensure_space(self.root)
         project=filename.lower().endswith('.cbp')
-        if project:
-            from .projects import stage_project
-            manifest=stage_project(path,target)
-        else:
-            manifest=stage_archive(path,target)
+        from .archive_crypto import decrypted_archive,is_encrypted
+        encrypted=is_encrypted(path)
+        if encrypted and not password:raise RestoreError('Enter the original archive encryption password. Automatic decryption is disabled.')
+        with decrypted_archive(path,self.uploads,password) as plain:
+            if project:
+                from .projects import stage_project
+                manifest=stage_project(plain,target)
+            else:
+                manifest=stage_archive(plain,target)
         record={'id':iid,'filename':Path(filename).name[:200],'container_name':manifest.get('project_name') if project else manifest.get('container_name'),'kind':'project' if project else 'container','member_count':len(manifest.get('members',[])) if project else 1,
                 'created_at':now(),'backup_created_at':manifest.get('created_at'),'version':manifest.get('cbu_version'),
-                'archive_sha256':sha256(path),'size':path.stat().st_size,'mode':manifest.get('mode')}
-        write_json(target/'import.json',record)
+                'encrypted':encrypted,'archive_sha256':sha256(path),'size':path.stat().st_size,'mode':manifest.get('mode')}
+        # A verified import is staged as plaintext. For subsequent GUI
+        # Prepare restore actions, retain only a freshly salted Argon2id
+        # verifier (never the original password or the archive encryption key).
+        # The verifier is separate from the public import record.
+        try:
+            if encrypted:
+                from nacl import pwhash
+                from .archive_crypto import password_bytes
+                verifier=pwhash.argon2id.str(password_bytes(password),opslimit=3,memlimit=64*1024*1024)
+                write_json(target/'archive-password-verifier.json',{'verifier':verifier.decode('ascii')})
+                record['password_check_available']=True
+            else:
+                record['password_check_available']=False
+            write_json(target/'import.json',record)
+        except Exception:
+            shutil.rmtree(target,ignore_errors=True)
+            raise
         return record
+
+    def verify_import_password(self,iid,password):
+        from nacl import pwhash
+        from nacl.exceptions import CryptoError
+        from .archive_crypto import password_bytes
+        with self.lock:
+            target=self.import_path(iid)
+            record=read_json(target/'import.json')
+            if not record.get('encrypted'):
+                return {'status':'ok'}
+            if not record.get('password_check_available') or not (target/'archive-password-verifier.json').is_file():
+                raise RestoreError('This archive was already verified before password confirmation was supported. Re-import the original archive to check its password.')
+            if not password:
+                raise RestoreError('Enter the original archive encryption password.')
+            try:
+                verifier=read_json(target/'archive-password-verifier.json')['verifier'].encode('ascii')
+                valid=pwhash.argon2id.verify(verifier,password_bytes(password))
+            except (CryptoError,ValueError,TypeError,KeyError,UnicodeError):
+                valid=False
+            if not valid:
+                raise RestoreError('Incorrect archive password.')
+            return {'status':'ok'}
 
     def list(self):
         imports=[read_json(p) for p in self.imports.glob('*/import.json')]
@@ -228,6 +283,7 @@ class RestoreManager:
             destination=other.get('Destination','')
             if destination.startswith(str(self.data)+'/') and any(destination==str(p) or str(p).startswith(destination+'/') or destination.startswith(str(p)+'/') for p in (self.root,self.binds)):
                 raise RestoreError('Nested CBU restore storage mounts are unsupported; use the single /data mount.')
+        helper_image_reference(self.engine,me)
         return me,mount
 
     def host_path(self,path,mount):
@@ -254,7 +310,7 @@ class RestoreManager:
                 'HostConfig':{'NetworkMode':'host','ReadonlyRootfs':True,'CapDrop':['ALL'],'SecurityOpt':['no-new-privileges:true'],
                               'Mounts':[{'Type':'bind','Source':self.host_path(probe,mount),'Target':'/cbu-output'}],
                               'LogConfig':{'Type':'none'}}}
-            cid=self.engine.create_helper(name,cfg)
+            cid=create_cbu_helper(self.engine,name,cfg,me)
             self.engine.start_container(cid)
             result=self.engine.wait_container(cid)
             if result.get('StatusCode')!=0:
@@ -277,7 +333,7 @@ class RestoreManager:
                                'SecurityOpt':['no-new-privileges:true'],
                                'Mounts':[{'Type':'bind','Source':path,'Target':'/cbu-check','ReadOnly':True}],
                                'LogConfig':{'Type':'none'}}}
-            cid=self.engine.create_helper(name,cfg)
+            cid=create_cbu_helper(self.engine,name,cfg,me)
             self.engine.start_container(cid)
             return self.engine.wait_container(cid).get('StatusCode')==0
         except DockerError:
@@ -560,12 +616,37 @@ class RestoreManager:
                                  'original_ipv4':endpoint.get('IPAddress') or '', 'original_ipv6':endpoint.get('GlobalIPv6Address') or '',
                                  'subnets':[str(n) for n in subnet_list(actual)],'parent':(actual.get('Options') or {}).get('parent',''),
                                  'reuse':bool(matched_network),'source_id':source_id,'target_id':actual.get('Id') or ''})
+        # Only top-level single-container archives export sources here;
+        # project members are handled by the coordinated project restore.
+        entry=mf.get('source_files') if group is None else None
+        source_export=None
+        if group is None:
+            from .compose_management import eligibility,layout_plan
+            from .projects import labels,occupied_project_names
+            # Standalone Docker containers get their own isolated Compose
+            # project when management is selected; do not change the existing
+            # incremental-restore rules for containers belonging to a stack.
+            if not stack_name:
+                management_project=suggest(re.sub(r'[^a-z0-9_-]','-',name.lower()),occupied_project_names(self.engine))
+                management_service=name
+                management_error=eligibility({'name':management_project,'members':[{'service':management_service}]})
+                if source_stack:
+                    warnings.append('Without a stack name, Compose management creates an independent one-container project. Other original services are not restored.')
+            else:
+                management_project=stack_name
+                management_service=service_name(src)
+                one_member=mf.get('source_project_members')==1 and not joining and bool(stack_name)
+                has_deps=any(labels(src).get(k) for k in ('com.docker.compose.depends_on','cbu.project.depends_on','cbu.project.original_depends_on'))
+                management_error=eligibility({'name':stack_name,'members':[{'service':management_service}]}) if one_member and not has_deps else 'A partial or joined stack is not linked to its own Compose file; use a complete Project restore for coordinated management.'
+            source_export=layout_plan(options,entry,name,management_project,management_error,warnings,errors)
+            source_export['management_service']=management_service
         return {'id':iid,'name':name,'original_name':original,'image':original_image,'target_image':target_image,
                 'original_stack':source_stack,'stack_name':stack_name,'service':service_name(src) if source_stack else '',
                 'stack_plan':stack_plan,'join_stack':joining,'join_requires_confirmation':stack_plan['requires_confirmation'],
                 'allow_unverified_stack':stack_plan['allow_unverified'],'stack_candidates':stack_plan['candidates'],
                 'start':bool(src.get('State',{}).get('Running')) if options is None else bool(options.get('start')),
                 'ports':port_rows,'mounts':mounts,'networks':network_rows,'network_definitions':definitions,
+                'source_files':{k:entry[k] for k in ('size','file_count','compose_files') if k in entry} if entry else None,'source_export':source_export,
                 'warnings':list(dict.fromkeys(warnings)),'errors':list(dict.fromkeys(errors))}
 
     def start(self,iid,options,confirmed):
@@ -609,7 +690,7 @@ class RestoreManager:
                            'SecurityOpt':['no-new-privileges:true'],'CapDrop':['ALL'],'CapAdd':['CHOWN','DAC_OVERRIDE','FOWNER','FSETID','SETFCAP'],
                            'LogConfig':{'Type':'none'}}}
         try:
-            cid=self.engine.create_helper(name,cfg)
+            cid=create_cbu_helper(self.engine,name,cfg,me)
             self.engine.start_container(cid)
             result=self.engine.wait_container(cid)
             if result.get('StatusCode')!=0 or result.get('Error'):
@@ -647,7 +728,7 @@ class RestoreManager:
                 raise RestoreError(prefix+' '+str(exc)) from exc
         return tag
 
-    def materialize(self,j,plan,root,shared=None,member_index=0):
+    def materialize(self,j,plan,root,shared=None,member_index=0,management=None):
         mf=read_json(root/'manifest.json');src=read_json(root/'container.json')
         pid_target_id=None
         if str(src['HostConfig'].get('PidMode','')).startswith('container:'):
@@ -824,6 +905,14 @@ class RestoreManager:
         self.write_job(j)
         if self.engine.inspect_image(target_image).get('Id')!=image_id:
             raise RestoreError('Restored image tag changed before container creation.')
+        if shared is not None and 'compose' in shared:
+            shared['compose'].add(plan,config)
+        elif management is not None:
+            if not stack:
+                from .projects import occupied_project_names
+                if management.document['name'] in occupied_project_names(self.engine):
+                    raise RestoreError('Compose management project name became occupied.')
+            management.add({**plan,'service':plan['source_export']['management_service'],'index':0,'dependencies':[]},config)
         cid=self.engine.create_container(plan['name'],config)
         if shared is None:
             j['container_id']=cid;j['resources']['container']=plan['name']
@@ -850,7 +939,16 @@ class RestoreManager:
     def run(self,j,plan):
         try:
             root=self.import_path(j['import_id'])
-            cid=self.materialize(j,plan,root)
+            from .compose_management import prepare_layout
+            from .projects import occupied_project_names
+            chosen=plan['source_export']
+            project=chosen['management_project_name']
+            service=chosen['management_service']
+            if chosen['management_enabled'] and not plan['stack_name'] and project in occupied_project_names(self.engine):
+                raise RestoreError('Compose management project name became occupied.')
+            management=prepare_layout(self,j,root,chosen,read_json(root/'manifest.json').get('source_files'),
+                                      {'name':project,'members':[{'index':0,'service':service}]})
+            cid=self.materialize(j,plan,root,management=management)
             result=self.engine.inspect_container(cid)
             state=result.get('State') or {}
             ns=result.get('NetworkSettings') or {}
@@ -859,10 +957,22 @@ class RestoreManager:
             j['runtime_state']=state.get('Status');j['health']=(state.get('Health') or {}).get('Status')
             if plan['start'] and not state.get('Running'):
                 raise RestoreError('Restored container was created but is not running. Check its Docker logs.')
+            if management is not None:
+                self.update(j,'Writing private Compose management file',98)
+                management.resolve_ports([{'service':service,'ports':j['actual_ports']}])
+                management.write()
+                j['resources']['project_files'].update(management_status='completed',
+                    management_file=management.host_file,project_name=project)
+                j['warnings'].extend(management.warnings)
             j.update(status='completed',stage='Completed',progress=100,finished_at=now())
             self.write_job(j)
         except Exception as exc:
-            LOG.exception('Restore failed: %s',j['id'])
+            project_files=j['resources'].get('project_files') or {}
+            if project_files.get('status')=='running':project_files['status']='failed'
+            if project_files.get('management_status')=='pending':
+                project_files['management_status']='failed'
+                j['warnings'].append('Compose management file was not completed; manage retained containers directly.')
+            LOG.error('Restore failed: %s (%s)',j['id'],type(exc).__name__)
             try:self.remove_helper(j)
             except Exception:j['warnings'].append('Restore helper cleanup failed.')
             j.update(status='failed',stage='Failed',error=str(exc) if isinstance(exc,(RestoreError,DockerError,StorageFull)) else 'Restore failed. Check CBU and Docker logs.',finished_at=now())

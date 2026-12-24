@@ -72,7 +72,7 @@ done
 check_namespace "$collector" "$backend"
 check_namespace "$collector" "$guard"
 curl -fsS -b "$cookie" "$base/api/backups/$jid/download" -o "$fixture/project.cbp"
-iid="$(curl -fsS -b "$cookie" -H 'Content-Type: application/octet-stream' -H 'X-CBU-Request: 1' --data-binary @"$fixture/project.cbp" "$base/api/restores/imports?filename=project.cbp" | jq -r '.id')"
+iid="$(curl -fsS -b "$cookie" -H 'Content-Type: application/octet-stream' -H 'X-CBU-Request: 1' -H "X-CBU-Archive-Password: ${CBU_ARCHIVE_PASSWORD:?Set CI archive password}" --data-binary @"$fixture/project.cbp" "$base/api/restores/imports?filename=project.cbp" | jq -r '.id')"
 curl -fsS -b "$cookie" "$base/api/projects/imports/$iid/plan" > "$fixture/plan.json"
 jq -e '(.errors|length)==0 and .name=="cbu-ci-pid-restored" and (.members|length)==3 and .members[0].service=="collector" and (.members[0].index as $owner | all(.members[1:][]; .pid_target_index==$owner))' "$fixture/plan.json"
 # Deliberately rename the owner: namespace references must not use source names/IDs.

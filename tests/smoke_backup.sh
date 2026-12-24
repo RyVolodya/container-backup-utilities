@@ -18,7 +18,7 @@ cleanup() {
 trap cleanup EXIT
 printf 'bind-fixture\n' > "$fixture/config.txt"
 docker volume create cbu-ci-volume >/dev/null
-docker run -d --name cbu-ci-source --label com.docker.compose.project=cbu-ci-single --label com.docker.compose.service=source --env TEST_VALUE=ci-marker -p 127.0.0.1:18088:80 \
+docker run -d --name cbu-ci-source --env TEST_VALUE=ci-marker -p 127.0.0.1:18088:80 \
   --mount type=volume,src=cbu-ci-volume,dst=/persistent \
   --mount "type=bind,src=$fixture/config.txt,dst=/config.txt,readonly" \
   --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock,readonly \
@@ -41,12 +41,15 @@ done
 [[ -z "$(docker ps -a --filter "label=cbu.internal.helper=$job" -q)" ]]
 [[ -z "$(docker images -q "cbu-snapshot:$job")" ]]
 curl -fsS -b "$cookie" "$base/api/backups/$job/download" -o "$fixture/backup.cbu"
+# Decrypt only inside isolated CI's temporary fixture, after validating ciphertext hash.
+docker compose exec -T cbu python -c 'import sys; from cbu.archive_crypto import decrypt_stream,load_password; from cbu.archive_file import read_header; read_header(sys.stdin.buffer); decrypt_stream(sys.stdin.buffer,sys.stdout.buffer,load_password("/data"))' < "$fixture/backup.cbu" > "$fixture/plain.cbu"
 python - "$fixture" <<'PY'
 import hashlib,io,json,pathlib,shutil,sys,tarfile
 root=pathlib.Path(sys.argv[1])
 job=json.loads((root/'job.json').read_text())
 assert hashlib.sha256((root/'backup.cbu').read_bytes()).hexdigest()==job['sha256']
-with tarfile.open(root/'backup.cbu','r:gz') as f:
+assert (root/'backup.cbu').read_bytes().startswith(b'CBUFILE\x01')
+with tarfile.open(root/'plain.cbu','r:gz') as f:
     manifest=json.load(f.extractfile('manifest.json'))
     assert manifest['format_version']==2 and manifest['mode']=='consistent'
     for name,meta in manifest['files'].items():
@@ -74,13 +77,13 @@ PY
 snapshot="$(cat "$fixture/snapshot-tag")"
 # Import via the public Restore API, not docker load. The existing source name,
 # volume and port must all be detected and mapped without replacing anything.
-iid="$(curl -fsS -b "$cookie" -H 'Content-Type: application/octet-stream' -H 'X-CBU-Request: 1' --data-binary @"$fixture/backup.cbu" "$base/api/restores/imports?filename=backup.cbu" | jq -r '.id')"
+iid="$(curl -fsS -b "$cookie" -H 'Content-Type: application/octet-stream' -H 'X-CBU-Request: 1' -H "X-CBU-Archive-Password: ${CBU_ARCHIVE_PASSWORD:?Set CI archive password}" --data-binary @"$fixture/backup.cbu" "$base/api/restores/imports?filename=backup.cbu" | jq -r '.id')"
 curl -fsS -b "$cookie" "$base/api/restores/imports/$iid/plan" > "$fixture/plan.json"
 jq -e '.errors|length==0' "$fixture/plan.json"
 jq -e '.name=="cbu-ci-source-restored" and (.ports[0].host_port=="") and ([.mounts[]|select(.type=="volume")][0].target=="cbu-ci-volume-restored")' "$fixture/plan.json"
-jq -e '.stack_name=="cbu-ci-single-restored" and (.target_image|startswith("alpine:3.20-restored-"))' "$fixture/plan.json"
+jq -e '.stack_name=="" and .source_export.management_available and .source_export.management_enabled and (.target_image|startswith("alpine:3.20-restored-"))' "$fixture/plan.json"
 restored_tag="$(jq -r '.target_image' "$fixture/plan.json")"
-jq '.confirmed=true | .start=true' "$fixture/plan.json" > "$fixture/restore.json"
+jq --arg folder "standalone-$iid" '.confirmed=true | .start=true | .generate_compose=true | .source_folder=$folder' "$fixture/plan.json" > "$fixture/restore.json"
 rid="$(curl -fsS -b "$cookie" -H 'Content-Type: application/json' -H 'X-CBU-Request: 1' --data-binary @"$fixture/restore.json" "$base/api/restores/imports/$iid/start" | jq -r '.id')"
 for attempt in $(seq 1 120); do
   curl -fsS -b "$cookie" "$base/api/restores" | jq -e --arg id "$rid" '.jobs[]|select(.id==$id)' > "$fixture/restore-job.json"
@@ -91,8 +94,8 @@ for attempt in $(seq 1 120); do
 done
 [[ "$state" == completed ]]
 [[ "$(docker inspect -f '{{.Config.Image}}' cbu-ci-source-restored)" == "$restored_tag" ]]
-[[ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' cbu-ci-source-restored)" == cbu-ci-single-restored ]]
-[[ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' cbu-ci-source-restored)" == source ]]
+[[ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' cbu-ci-source-restored)" == cbu-ci-source-restored ]]
+[[ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' cbu-ci-source-restored)" == cbu-ci-source-restored ]]
 [[ "$(docker image inspect -f '{{.Id}}' alpine:3.20)" == "$source_image" ]]
 [[ "$(docker exec cbu-ci-source-restored cat /writable.txt)" == writable-fixture ]]
 [[ "$(docker exec cbu-ci-source-restored cat /persistent/hello.txt)" == volume-fixture ]]
@@ -103,6 +106,23 @@ done
 [[ "$(docker inspect -f '{{.State.Running}}' cbu-ci-source-restored)" == true ]]
 [[ "$(docker port cbu-ci-source-restored 80/tcp)" != "127.0.0.1:18088" ]]
 docker inspect cbu-ci-source-restored | jq -e '.[0].Mounts[]|select(.Destination=="/var/run/docker.sock")|.Source=="/var/run/docker.sock" and .RW==false'
+directory="$(jq -er '.resources.project_files|select(.management_status=="completed")|.directory' "$fixture/restore-job.json")"
+[[ "$(jq -er .resources.project_files.management_file "$fixture/restore-job.json")" == "$directory/compose.yaml" ]]
+compose_restore() { sudo sh -c 'cd "$1"; shift; unset COMPOSE_PROJECT_NAME COMPOSE_FILE COMPOSE_ENV_FILES; exec docker compose "$@"' sh "$directory" "$@"; }
+compose_restore config --quiet
+[[ "$(compose_restore ps -q)" == "$(docker inspect -f '{{.Id}}' cbu-ci-source-restored)" ]]
+compose_restore stop
+[[ "$(docker inspect -f '{{.State.Running}}' cbu-ci-source-restored)" == false ]]
+compose_restore start
+[[ "$(docker inspect -f '{{.State.Running}}' cbu-ci-source-restored)" == true ]]
+compose_restore down
+[[ -z "$(compose_restore ps -aq)" ]]
+compose_restore up -d --pull never --no-build
+[[ "$(docker exec cbu-ci-source-restored cat /persistent/hello.txt)" == volume-fixture ]]
+[[ "$(docker exec cbu-ci-source-restored cat /writable.txt)" == writable-fixture ]]
+[[ "$(docker exec cbu-ci-source-restored cat /config.txt)" == bind-fixture ]]
+[[ "$(docker inspect -f '{{.State.Running}}' cbu-ci-source)" == true ]]
+compose_restore down
 curl -fsS -b "$cookie" -H 'X-CBU-Request: 1' -X POST "$base/api/restores/imports/$iid/delete"
 curl -fsS -b "$cookie" -H 'X-CBU-Request: 1' -X POST "$base/api/backups/$job/delete"
 echo "Docker backup/restore smoke test passed: image import, writable layer, volume, bind file, external socket, config, port/name/volume conflicts, original running."

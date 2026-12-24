@@ -461,3 +461,47 @@ def test_live_pid_resolution_mismatch(project,monkeypatch):
     inspect=e.inspect_container
     monkeypatch.setattr(e,'inspect_container',lambda id:dict(e.members['db'],Id='other-owner') if id=='demo-db' else inspect(id))
     assert any('does not match' in err for err in backup_plan(b,'demo')[0]['errors'])
+
+
+def test_missing_cbu_image_blocks_project_before_shutdown(project,monkeypatch):
+    b,e=project
+    old=e.inspect_image
+    def inspect(ref):
+        if ref==e.me['Image']:raise DockerNotFound('original CBU image removed')
+        return old(ref)
+    monkeypatch.setattr(e,'inspect_image',inspect)
+    result,_,_=backup_plan(b,'demo')
+    assert result['errors'] and 'running CBU container image is unavailable' in result['errors'][0]
+    with pytest.raises(BackupError,match='recreate the CBU container'):
+        start_backup(b,'demo',True)
+    assert all(c['State']['Running'] for c in e.members.values())
+    assert not e.events
+
+
+def test_project_snapshot_tag_fallback(project,monkeypatch):
+    b,e=project
+    old=e.inspect_image
+    def inspect(ref):
+        if ref==IMAGE:raise DockerNotFound('snapshot ID cannot be resolved')
+        if ref==e.snapshot:return {'Id':IMAGE,'Architecture':'amd64','Os':'linux'}
+        return old(ref)
+    monkeypatch.setattr(e,'inspect_image',inspect)
+    start_backup(b,'demo',True);j=wait(b)
+    assert j['status']=='completed',j
+    assert all(c['State']['Running'] for c in e.members.values())
+
+
+def test_project_snapshot_tag_fallback_rejects_mismatched_metadata(project,monkeypatch):
+    b,e=project
+    old=e.inspect_image
+    def inspect(ref):
+        if ref==IMAGE:raise DockerNotFound('snapshot ID cannot be resolved')
+        if ref==e.snapshot:return {'Id':'sha256:'+'1'*64,'Architecture':'amd64','Os':'linux'}
+        return old(ref)
+    monkeypatch.setattr(e,'inspect_image',inspect)
+    start_backup(b,'demo',True);j=wait(b)
+    assert j['status']=='failed',j
+    assert 'does not match the verified image archive' in j['error']
+    assert j['failed_stage']=='Exporting image and layers: demo-db'
+    assert all(c['State']['Running'] for c in e.members.values())
+    assert not list(b.archives.iterdir())

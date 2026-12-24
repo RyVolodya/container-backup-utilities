@@ -39,7 +39,7 @@ def test_requires_auth(context):
     c,_,_=context
     for endpoint in ['dashboard','containers','containers/abc','networks','networks/net','volumes','volumes/db','auth/me']:
         assert c.get('/api/'+endpoint).status_code==401
-    assert c.get('/api/health').json()['version']=='1.0.4'
+    assert c.get('/api/health').json()['version']=='1.1.9'
 
 def test_auth_and_logout(context):
     c,_,_=context
@@ -229,3 +229,29 @@ def test_dashboard_container_state_groups(context):
     engine.containers=lambda:[]
     dashboard=c.get('/api/dashboard').json()
     assert dashboard['container_states']=={'running':0,'stopped':0,'error':0,'other':0}
+
+def test_confidential_error_responses(context,caplog):
+    c,engine,_=context;sign_in(c)
+    sentinel='fixture-daemon-warning-secret'
+    engine.volumes=lambda:([V],[sentinel])
+    for route in ('/api/dashboard','/api/volumes'):
+        response=c.get(route);assert response.status_code==200
+        assert sentinel not in response.text and response.json()['warnings']
+    def invalid():raise ValueError(sentinel)
+    engine.info=invalid
+    response=c.get('/api/dashboard')
+    assert response.status_code==500 and sentinel not in response.text and sentinel not in caplog.text
+    response=c.post('/api/auth/login',json={'username':'admin','password':sentinel*100},headers=HEADERS)
+    assert response.status_code==422 and sentinel not in response.text
+
+def test_secret_response_allowlists():
+    from cbu.remote_storage import public
+    from cbu.restore import public_restore_plan
+    from cbu.project_restore import public_plan
+    sentinel='fixture-never-return-secret'
+    result=public({'kind':'sftp','name':'Backup','id':'profile','sftp_auth':'password','password':sentinel,'future_secret':sentinel})
+    assert result['password_configured'] and sentinel not in str(result)
+    plan={'id':'backup','name':'container','ports':[],'network_definitions':{'password':sentinel},'raw_config':sentinel}
+    assert public_restore_plan(plan)=={'id':'backup','name':'container','ports':[]}
+    result=public_plan({'id':'backup','name':'project','kind':'project','members':[plan],'source_files':{'compose_files':['compose.yaml'],'raw_text':sentinel},'raw_config':sentinel})
+    assert sentinel not in str(result) and result['source_files']['compose_files']==['compose.yaml']

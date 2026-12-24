@@ -19,7 +19,7 @@ from .backup import BackupError
 from .storage import StorageFull
 
 ID=re.compile(r'^[0-9a-f]{32}$')
-KEY=re.compile(r'^cbu-[0-9a-f]{32}\.(?:cbu|cbp|json)(?:\.part-[0-9a-f]{32})?$')
+KEY=re.compile(r'^(?:cbu-[0-9a-f]{32}\.json|[A-Za-z0-9_-][A-Za-z0-9_.-]{0,189}\.(?:cbu|cbp))(?:\.part-[0-9a-f]{32})?$')
 FINGERPRINT=re.compile(r'^SHA256:[A-Za-z0-9+/]{43}$')
 NAME=re.compile(r'^[A-Za-z0-9_. -]{1,80}$')
 HOST=re.compile(r'^[A-Za-z0-9_.:\-]{1,253}$')
@@ -121,7 +121,10 @@ def validated(data,old=None):
 
 
 def public(config):
-    result={k:v for k,v in config.items() if k not in SECRET_FIELDS}
+    # An allowlist makes newly added credential fields private by default.
+    fields=('id','name','kind','host','port','username','folder','fingerprint','sftp_auth',
+            'share','encrypt','require_signing','smb_dialect','bucket','endpoint','region','path_style','created_at','updated_at')
+    result={k:config[k] for k in fields if k in config}
     result['credentials_configured']=any(bool(config.get(k)) for k in SECRET_FIELDS)
     if config['kind']=='sftp':
         # Existing v0.6.0/v0.6.1 profiles keep their original runtime behavior
@@ -186,6 +189,7 @@ class NFSRepository(FileRepository):
     def exists(self,key):
         try:return stat.S_ISREG(os.lstat(self.checked(key)).st_mode)
         except FileNotFoundError:return False
+    def size(self,key):return os.stat(self.checked(key),follow_symlinks=False).st_size
     def open_read(self,key):return os.fdopen(os.open(self.checked(key),os.O_RDONLY|os.O_NOFOLLOW),'rb')
     @contextmanager
     def open_write(self,key):
@@ -267,6 +271,7 @@ class SFTPRepository(FileRepository):
     def exists(self,key):
         try:self.sftp.stat(self.path(key));return True
         except FileNotFoundError:return False
+    def size(self,key):return self.sftp.stat(self.path(key)).st_size
     def open_read(self,key):return self.sftp.open(self.path(key),'rb')
     def open_write(self,key):return self.sftp.open(self.path(key),'wx')
     def rename(self,a,b):self.sftp.rename(self.path(a),self.path(b))
@@ -381,6 +386,10 @@ class SMBRepository(FileRepository):
                 # a successful listing and check the exact case-insensitive name.
                 return any(name.casefold()==key.casefold() for name in self.list())
             raise smb_error(exc,'file lookup') from None
+    def size(self,key):
+        try:return self.smb.stat(self.path(key),**self.args).st_size
+        except Exception:
+            with self.open_read(key) as f:return f.seek(0,os.SEEK_END)
     @contextmanager
     def open_read(self,key):
         try:
@@ -453,6 +462,7 @@ class S3Repository:
     def put_file(self,key,source,callback):
         self.client.upload_file(str(source),self.bucket,self.path(key),Callback=callback,Config=self.transfer)
     def put_marker(self,key,data):self.client.put_object(Bucket=self.bucket,Key=self.path(key),Body=data,ContentType='application/json')
+    def size(self,key):return self.client.head_object(Bucket=self.bucket,Key=self.path(key))['ContentLength']
     def open_read(self,key):return self.client.get_object(Bucket=self.bucket,Key=self.path(key))['Body']
     def remove(self,key):self.client.delete_object(Bucket=self.bucket,Key=self.path(key))
     def space(self):return None
@@ -487,33 +497,78 @@ def read_marker(repo,key):
         if m['object']!='cbu-'+m['id']+ext:raise ValueError()
         if not (isinstance(m['filename'],str) and len(m['filename'])<=200 and m['filename'].endswith(ext) and '/' not in m['filename'] and chr(92) not in m['filename']):raise ValueError()
         if not (isinstance(m['created_at'],str) and len(m['created_at'])<=64 and isinstance(m['target'],str) and len(m['target'])<=128):raise ValueError()
+        if 'encrypted' in m and type(m['encrypted']) is not bool:raise ValueError()
         if not (ID.fullmatch(m['origin']) and (m.get('schedule_id') is None or ID.fullmatch(m['schedule_id']))):raise ValueError()
     except (AssertionError,ValueError,KeyError,TypeError):raise RemoteError('Invalid remote archive metadata.') from None
-    return {k:m.get(k) for k in ('format','id','object','filename','sha256','size','kind','created_at','target','origin','schedule_id')}
+    return {**{k:m.get(k) for k in ('format','id','object','filename','sha256','size','kind','created_at','target','origin','schedule_id')},'encrypted':m.get('encrypted',False)}
 
+
+def named_marker(header,offset):
+    return {'format':2,'id':header['id'],'object':header['filename'],'filename':header['filename'],
+            'sha256':header['sha256'],'size':header['size']+offset,'payload_size':header['size'],
+            'kind':header['kind'],'created_at':header['created_at'],'target':header['target'],
+            'origin':header['origin'],'schedule_id':header['schedule_id'],'encrypted':True}
+
+def read_named(repo,key):
+    from .archive_file import read_header,ArchiveFileError
+    try:
+        with repo.open_read(key) as f:
+            header,offset=read_header(f)
+            if not hasattr(repo,'size'):size=f.seek(0,os.SEEK_END)
+        if hasattr(repo,'size'):size=repo.size(key)
+        marker=named_marker(header,offset)
+        if marker['object']!=key or marker['size']!=size:raise RemoteError('Incomplete single-file archive or filename mismatch.')
+        return marker
+    except (ArchiveFileError,OSError,ValueError) as exc:raise RemoteError('Invalid or incomplete single-file archive.') from None
 
 def catalog(repo):
+    from .archive_file import valid_filename
     keys=repo.list()
     if len(keys)>MAX_LIST:raise RemoteError('Repository is too large. Use separate storage folders.')
-    result=[];invalid=0
+    result=[];invalid=0;legacy_objects=set()
     for key in keys:
         if not re.fullmatch(r'cbu-[0-9a-f]{32}\.json',key):continue
         try:
             marker=read_marker(repo,key)
+            legacy_objects.add(marker['object'])
             if not repo.exists(marker['object']):raise RemoteError('Remote archive is missing.')
             result.append(marker)
         except RemoteError:invalid+=1
-    return {'items':sorted(result,key=lambda m:m['created_at'],reverse=True),'invalid':invalid,'space':repo.space()}
+    for key in keys:
+        if key in legacy_objects or not valid_filename(key) or not KEY.fullmatch(key):continue
+        # The old opaque data objects have no independent catalog metadata.
+        if re.fullmatch(r'cbu-[0-9a-f]{32}\.(?:cbu|cbp)',key):continue
+        try:result.append(read_named(repo,key))
+        except RemoteError:invalid+=1
+    counts={}
+    for m in result:counts[m['id']]=counts.get(m['id'],0)+1
+    invalid+=sum(1 for m in result if counts[m['id']]>1)
+    return {'items':sorted((m for m in result if counts[m['id']]==1),key=lambda m:m['created_at'],reverse=True),'invalid':invalid,'space':repo.space()}
 
+def find_archive(repo,aid):
+    matches=[m for m in catalog(repo)['items'] if m['id']==aid]
+    if len(matches)!=1:raise RemoteError('Remote archive not found or is incomplete.')
+    return matches[0]
 
-def verify_stream(repo,marker,write=None,progress=lambda n:None):
-    digest=hashlib.sha256();total=0
+def verify_stream(repo,marker,write=None,progress=lambda n:None,expected_sha=None):
+    """Check all bytes. For a single-file envelope verify its embedded payload
+    hash and compare the entire object against the local archive on upload."""
+    from .archive_file import read_header,ArchiveFileError
+    digest=hashlib.sha256();whole=hashlib.sha256();total=0
     with repo.open_read(marker['object']) as f:
+        if marker['format']==2:
+            try:header,offset,raw=read_header(f,with_bytes=True)
+            except ArchiveFileError:raise RemoteError('Invalid single-file archive metadata.') from None
+            if named_marker(header,offset)!=marker:raise RemoteError('Remote archive metadata changed.')
+            whole.update(raw);total+=len(raw)
+            if write:write(raw)
+            progress(len(raw))
         while chunk:=f.read(BLOCK):
             total+=len(chunk)
             if total>marker['size']:raise RemoteError('Remote archive size does not match its metadata.')
-            digest.update(chunk)
+            digest.update(chunk);whole.update(chunk)
             if write:write(chunk)
             progress(len(chunk))
-    if total!=marker['size'] or not hmac.compare_digest(digest.hexdigest(),marker['sha256']):
+    if total!=marker['size'] or not hmac.compare_digest(digest.hexdigest(),marker['sha256']) or (expected_sha and not hmac.compare_digest(whole.hexdigest(),expected_sha)):
         raise RemoteError('Remote archive SHA-256 or size verification failed.')
+    return whole.hexdigest()

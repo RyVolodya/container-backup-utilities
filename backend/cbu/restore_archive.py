@@ -10,7 +10,7 @@ from .storage import ensure_space, GuardedWriter
 
 META_LIMIT=16*1024*1024
 HEX=re.compile(r'^[0-9a-f]{64}$')
-ALLOWED=re.compile(r'^(container\.json|image-original\.json|image-snapshot\.json|networks\.json|volumes\.json|images/image\.tar|mounts/[0-9]{3,5}/(kind\.json|data\.tar))$')
+ALLOWED=re.compile(r'^(container\.json|image-original\.json|image-snapshot\.json|networks\.json|volumes\.json|images/image\.tar|project-files\.tar|mounts/[0-9]{3,5}/(kind\.json|data\.tar))$')
 
 
 class RestoreError(Exception):
@@ -222,11 +222,25 @@ def stage_archive(path,root):
                     if name!='manifest.json' or member.size>META_LIMIT:
                         raise RestoreError('CBU manifest must be the first archive member.')
                     manifest=json.load(archive.extractfile(member))
-                    if not isinstance(manifest,dict) or manifest.get('format')!='CBU' or manifest.get('format_version') not in (1,2):
+                    if not isinstance(manifest,dict) or manifest.get('format')!='CBU' or manifest.get('format_version') not in (1,2,3):
                         raise RestoreError('Unsupported CBU archive format.')
                     files=manifest.get('files')
                     if not isinstance(files,dict) or len(files)>3000 or any(not ALLOWED.fullmatch(k) for k in files):
                         raise RestoreError('Invalid archive file manifest.')
+                    from .project_files import BUNDLE,validate_entry
+                    if manifest['format_version']==3:
+                        entry=manifest.get('source_files')
+                        validate_entry(entry)
+                        # No unbounded or unreferenced source bundle, and no
+                        # disagreement between the two checksum manifests.
+                        item=files.get(BUNDLE)
+                        if not isinstance(item,dict) or any(item.get(k)!=entry[k] for k in ('size','sha256')):
+                            raise RestoreError('Compose source archive does not match the file manifest.')
+                        count=manifest.get('source_project_members')
+                        if type(count) is not int or count<0:
+                            raise RestoreError('Invalid source project member count.')
+                    elif BUNDLE in files or 'source_files' in manifest or 'source_project_members' in manifest:
+                        raise RestoreError('Unexpected Compose source archive metadata.')
                     from .backup import write_json
                     write_json(root/'manifest.json',manifest)
                     continue
@@ -284,6 +298,9 @@ def stage_archive(path,root):
         if not isinstance(tag,str) or not re.fullmatch(r'cbu-snapshot:[0-9a-f]{32}',tag) or image.get('archive')!='images/image.tar' or not re.fullmatch(r'sha256:[0-9a-f]{64}',str(image.get('id'))):
             raise RestoreError('Invalid CBU image identity.')
         validate_image(root/'images/image.tar',tag,image['id'],image.get('config_digest'))
+        if manifest['format_version']==3:
+            from .project_files import BUNDLE,inspect_bundle
+            inspect_bundle(root/BUNDLE,manifest['source_files'])
         return manifest
     except RestoreError:
         shutil.rmtree(root,ignore_errors=True)

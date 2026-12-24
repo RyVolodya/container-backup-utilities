@@ -41,7 +41,7 @@ for service in agent db server; do
   done
   [[ "$status" == completed ]]
   curl -fsS -b "$cookie" "$base/api/backups/$jid/download" -o "$fixture/$service.cbu"
-  iid="$(curl -fsS -b "$cookie" -H 'Content-Type: application/octet-stream' -H 'X-CBU-Request: 1' --data-binary @"$fixture/$service.cbu" "$base/api/restores/imports?filename=$service.cbu" | jq -r .id)"
+  iid="$(curl -fsS -b "$cookie" -H 'Content-Type: application/octet-stream' -H 'X-CBU-Request: 1' -H "X-CBU-Archive-Password: ${CBU_ARCHIVE_PASSWORD:?Set CI archive password}" --data-binary @"$fixture/$service.cbu" "$base/api/restores/imports?filename=$service.cbu" | jq -r .id)"
   curl -fsS -b "$cookie" "$base/api/restores/imports/$iid/plan" > "$fixture/plan.json"
   jq -e --arg stack "$restored_stack" --arg net "$restored_network" --arg vol "$restored_volume" \
     '(.errors|length)==0 and .stack_name==$stack and .networks[0].name==$net and .mounts[0].target==$vol' "$fixture/plan.json"

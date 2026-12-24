@@ -10,8 +10,9 @@ from pathlib import Path
 
 from .backup import write_json, now, BackupError
 from .storage import GuardedWriter, ensure_space, StorageFull
+from .restore_archive import RestoreError
 from .remote_storage import (ID, RemoteError, validated, public, repository, catalog,
-                             read_marker, verify_stream)
+                             read_marker, verify_stream, find_archive, named_marker, read_named)
 
 LOG=logging.getLogger(__name__)
 ACTIVE_REMOTE={'pending','running'}
@@ -23,6 +24,7 @@ class RemoteManager:
         self.root=Path(data_root)/'remote';self.path=self.root/'state.json'
         self.lock=threading.RLock();self.io_lock=threading.Lock();self.stop=threading.Event();self.wake=threading.Event();self.thread=None
         self.state={'origin':uuid.uuid4().hex,'profiles':{},'imports':[]}
+        self.import_passwords={}
 
     def save(self):
         pending=[r for r in self.state['imports'] if r['status'] in ACTIVE_REMOTE]
@@ -34,12 +36,13 @@ class RemoteManager:
         self.root.mkdir(mode=0o700,parents=True,exist_ok=True);self.root.chmod(0o700)
         if self.path.is_file():self.state=json.loads(self.path.read_text())
         for r in self.state['imports']:
-            if r['status']=='running':r.update(status='failed',error='CBU restarted during remote import. Check Restore for an existing import, or try again.',finished_at=now())
+            if r['status']=='running' or (r['status']=='pending' and r.get('requires_password')):r.update(status='failed',error='CBU restarted during remote import. Check Restore for an existing import, or try again.',finished_at=now())
         with self.backups.lock:
             for j in self.backups._all():
                 if j.get('remote_status')=='running':
                     j.update(remote_status='pending',remote_phase='Waiting to reconnect',remote_progress=0)
                     self.backups._write(j)
+        self.backups.archive_origin=self.state['origin']
         self.save();self.stop.clear()
         if start_worker:
             self.thread=threading.Thread(target=self.loop,daemon=True,name='cbu-remote-storage');self.thread.start()
@@ -51,7 +54,7 @@ class RemoteManager:
     def loop(self):
         while not self.stop.is_set():
             try:self.tick()
-            except Exception:LOG.exception('Remote storage worker could not process its queue')
+            except Exception:LOG.error('Remote storage worker could not process its queue')
             self.wake.wait(2);self.wake.clear()
 
     def get(self,sid):
@@ -98,7 +101,10 @@ class RemoteManager:
         with self.backups.lock:
             j=self.backups._read(jid)
             if j['status']!='completed':raise RemoteError('A completed local archive is required.')
-            self.backups.download(jid)
+            path,_=self.backups.download(jid)
+            # Direct manager tests/legacy offline consumers may omit an encryption
+            # key; the running CBU service always initializes it before use.
+            if self.backups.archive_password:self.backups.require_protected(path)
             if j.get('remote_status') in ACTIVE_REMOTE:raise RemoteError('A remote copy is already queued or running.')
             if j.get('remote_storage_id') and j['remote_storage_id']!=sid:
                 raise RemoteError('This archive already has a remote storage destination.')
@@ -170,12 +176,13 @@ class RemoteManager:
                 if any(r['storage_id']==sid and r['archive_id']==aid and r['status'] in ACTIVE_REMOTE for r in self.state['imports']):
                     raise RemoteError('Wait for the queued remote import.')
             with self.connector(self.get(sid)) as repo:
-                key='cbu-'+aid+'.json';m=read_marker(repo,key)
-                repo.remove(m['object']);repo.remove(key)
+                m=find_archive(repo,aid)
+                repo.remove(m['object'])
+                if m['format']==1:repo.remove('cbu-'+aid+'.json')
             return {'status':'ok'}
         finally:self.io_lock.release()
 
-    def queue_import(self,sid,aid):
+    def queue_import(self,sid,aid,password=None):
         self.get(sid)
         if not ID.fullmatch(aid):raise RemoteError('Invalid remote archive ID.')
         with self.lock:
@@ -184,6 +191,9 @@ class RemoteManager:
             if sum(r['status'] in ACTIVE_REMOTE for r in self.state['imports'])>=32:raise RemoteError('Too many queued remote imports.')
             job={'id':uuid.uuid4().hex,'storage_id':sid,'archive_id':aid,'created_at':now(),'status':'pending',
                  'progress':0,'phase':'Queued','import_id':None,'error':None}
+            if password:
+                self.import_passwords[job['id']]=password
+                job['requires_password']=True
             self.state['imports'].append(job);self.save()
         self.wake.set();return copy.deepcopy(job)
 
@@ -211,17 +221,27 @@ class RemoteManager:
         return {'format':1,'id':j['id'],'object':'cbu-'+j['id']+('.cbp' if kind=='project' else '.cbu'),
                 'filename':j['filename'],'sha256':j['sha256'],'size':j['size'],'kind':kind,
                 'created_at':j['created_at'],'target':j['container_name'],'origin':self.state['origin'],
-                'schedule_id':j.get('schedule_id')}
+                'schedule_id':j.get('schedule_id'),'encrypted':bool(j.get('encrypted'))}
 
     def upload(self,j):
         jid=j['id'];leased=False
         try:
             cfg=self.get(j['remote_storage_id']);marker=self.marker(j);key='cbu-'+jid+'.json'
             path,_=self.backups.claim_download(jid);leased=True
+            from .archive_file import MAGIC as FILE_MAGIC,read_header
+            with path.open('rb') as f:
+                if f.read(len(FILE_MAGIC))==FILE_MAGIC:
+                    f.seek(0);header,offset=read_header(f)
+                    marker=named_marker(header,offset)
+                    if marker['id']!=jid or marker['filename']!=j['filename'] or marker['size']!=j['size']:
+                        raise RemoteError('Local archive metadata does not match backup job.')
+
+            if self.backups.archive_password:self.backups.require_protected(path)
             self.upload_update(jid,remote_status='running',remote_phase='Uploading',remote_progress=0,remote_error=None)
             with self.connector(cfg) as repo:
-                existing=repo.exists(key)
-                if existing and read_marker(repo,key)!=marker:raise RemoteError('Remote archive metadata conflicts with this backup.')
+                named=marker['format']==2
+                existing=repo.exists(marker['object'] if named else key)
+                if existing and (read_named(repo,marker['object']) if named else read_marker(repo,key))!=marker:raise RemoteError('Remote archive metadata conflicts with this backup.')
                 uploaded=False
                 if not repo.exists(marker['object']):
                     if existing:raise RemoteError('The remote archive is missing; remove the invalid object before retrying.')
@@ -230,14 +250,17 @@ class RemoteManager:
                     repo.put_file(marker['object'],path,self.progress(j['size'],lambda p,n,s:self.upload_update(jid,remote_progress=p,remote_bytes=n,remote_speed=s)))
                     uploaded=True
                 self.upload_update(jid,remote_phase='Verifying SHA-256',remote_progress=0)
-                try:verify_stream(repo,marker,progress=self.progress(j['size'],lambda p,n,s:self.upload_update(jid,remote_progress=p,remote_bytes=n,remote_speed=s)))
+                try:verify_stream(repo,marker,progress=self.progress(j['size'],lambda p,n,s:self.upload_update(jid,remote_progress=p,remote_bytes=n,remote_speed=s)),expected_sha=j['sha256'])
                 except Exception:
                     if uploaded and not existing:
                         try:repo.remove(marker['object'])
                         except Exception:pass
                     raise
-                if not existing:repo.put_marker(key,json.dumps(marker,ensure_ascii=False).encode())
-                if read_marker(repo,key)!=marker:raise RemoteError('Remote archive metadata verification failed.')
+                if not named:
+                    if not existing:repo.put_marker(key,json.dumps(marker,ensure_ascii=False).encode())
+                    if read_marker(repo,key)!=marker:raise RemoteError('Remote archive metadata verification failed.')
+                elif read_named(repo,marker['object'])!=marker:
+                    raise RemoteError('Remote archive metadata verification failed.')
                 # Remote retention is opt-in per scheduled backup by its existing keep count;
                 # never touch manually created or another installation's archives.
                 warning=None
@@ -258,7 +281,8 @@ class RemoteManager:
         # Count only complete objects whose markers are in the catalog. Never delete the current verified copy.
         for m in sorted(entries,key=lambda v:(v['created_at'],v['id']),reverse=True)[keep:]:
             if m['id']==marker['id']:continue
-            repo.remove(m['object']);repo.remove('cbu-'+m['id']+'.json')
+            repo.remove(m['object'])
+            if m['format']==1:repo.remove('cbu-'+m['id']+'.json')
 
     def import_archive(self,r):
         rid=r['id'];path=None
@@ -266,20 +290,24 @@ class RemoteManager:
             cfg=self.get(r['storage_id'])
             self.import_update(rid,status='running',phase='Downloading',progress=0,error=None)
             with self.connector(cfg) as repo:
-                marker=read_marker(repo,'cbu-'+r['archive_id']+'.json')
+                marker=find_archive(repo,r['archive_id'])
+                if marker.get('encrypted') and not self.import_passwords.get(rid):raise RestoreError('Enter the original archive encryption password.')
                 path=self.restores.upload_path();ensure_space(self.restores.root,marker['size'])
                 with os.fdopen(os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as f:
                     writer=GuardedWriter(f,self.restores.root)
                     verify_stream(repo,marker,write=writer.write,progress=self.progress(marker['size'],lambda p,n,s:self.import_update(rid,progress=p,bytes=n,speed=s)))
                     f.flush();os.fsync(f.fileno())
             self.import_update(rid,phase='Validating and staging for restore',progress=100)
-            imported=self.restores.ingest(path,marker['filename'])
+            password=self.import_passwords.get(rid)
+            if r.get('requires_password') and not password:raise RestoreError('Re-enter the archive password and try again.')
+            imported=self.restores.ingest(path,marker['filename'],password) if password else self.restores.ingest(path,marker['filename'])
             self.import_update(rid,status='completed',phase='Ready to restore',import_id=imported['id'],
                                kind=imported['kind'],filename=imported['filename'],finished_at=now())
         except Exception as exc:
-            message=str(exc) if isinstance(exc,(BackupError,RemoteError,StorageFull)) else 'Remote import failed or archive validation failed.'
+            message=str(exc) if isinstance(exc,(BackupError,RemoteError,StorageFull,RestoreError)) else 'Remote import failed or archive validation failed.'
             self.import_update(rid,status='failed',phase='Failed',error=message,finished_at=now())
         finally:
+            with self.lock:self.import_passwords.pop(rid,None)
             if path:path.unlink(missing_ok=True)
 
     def tick(self):
@@ -289,7 +317,7 @@ class RemoteManager:
             jobs=self.backups._all()
             for job in jobs:
                 if job.get('remote_status')=='pending' and job['status']=='failed':
-                    job.update(remote_status='failed',remote_phase='Local backup failed',remote_error='No completed local archive to copy.')
+                    job.update(remote_status='failed',remote_phase='Local backup failed',remote_error='Remote copy was not attempted because the local backup failed.',remote_finished_at=now())
                     self.backups._write(job)
             j=next((j for j in sorted(jobs,key=lambda j:j['created_at']) if j['status']=='completed' and j.get('remote_status')=='pending'),None)
         if j:
