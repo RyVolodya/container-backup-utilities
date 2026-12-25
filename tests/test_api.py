@@ -39,7 +39,7 @@ def test_requires_auth(context):
     c,_,_=context
     for endpoint in ['dashboard','containers','containers/abc','networks','networks/net','volumes','volumes/db','auth/me']:
         assert c.get('/api/'+endpoint).status_code==401
-    assert c.get('/api/health').json()['version']=='1.1.9'
+    assert c.get('/api/health').json()['version']=='1.1.10'
 
 def test_auth_and_logout(context):
     c,_,_=context
@@ -110,11 +110,14 @@ def test_schedules_auth_csrf_config_and_validation(context):
     r=c.post('/api/schedules',json=data,headers=HEADERS);assert r.status_code==201,r.text
     sid=r.json()['id']
     assert c.get('/api/schedules').json()['items'][0]['id']==sid
+    assert r.json()['mode']=='consistent'
+    assert c.post('/api/schedules',json=data|{'mode':'invalid'},headers=HEADERS).status_code==422
     assert c.get('/api/schedules/targets').status_code==200
     token='123456789:'+('a'*35)
     assert c.post('/api/schedules/telegram/settings',json={'enabled':False,'token':token,'chat_id':'-100123456'},headers=HEADERS).status_code==200
     assert token not in c.get('/api/schedules').text
-    assert c.post('/api/schedules/'+sid+'/update',json=data|{'keep':3},headers=HEADERS).status_code==200
+    assert c.post('/api/schedules/'+sid+'/update',json=data|{'keep':3,'mode':'live'},headers=HEADERS).status_code==200
+    assert c.get('/api/schedules').json()['items'][0]['mode']=='live'
     assert c.post('/api/schedules/'+sid+'/run',json={'confirmed':False},headers=HEADERS).status_code==409
     assert c.post('/api/schedules/'+sid+'/delete',json={},headers=HEADERS).status_code==200
     assert c.get('/api/schedules').json()['items']==[]

@@ -60,6 +60,8 @@ def validated(data):
     if not isinstance(target,str) or not NAME.fullmatch(target):raise BackupError('Invalid container or project name.')
     kind=data.get('kind')
     if kind not in ('container','project'):raise BackupError('Select a container or project.')
+    mode=data.get('mode','consistent')
+    if mode not in ('consistent','live'):raise BackupError('Select a valid backup mode.')
     frequency=data.get('frequency')
     if frequency not in ('daily','weekly'):raise BackupError('Select daily or weekly.')
     clock=data.get('time')
@@ -73,8 +75,8 @@ def validated(data):
     enabled=bool(data.get('enabled',True))
     remote_id=data.get('remote_storage_id') or None
     if remote_id is not None and (not isinstance(remote_id,str) or not re.fullmatch(r'[0-9a-f]{32}',remote_id)):raise BackupError('Invalid remote storage profile.')
-    if not data.get('confirmed'):raise BackupError('Confirm scheduled downtime and automatic retention.')
-    return {'kind':kind,'target':target,'frequency':frequency,'time':clock,'weekday':weekday,
+    if not data.get('confirmed'):raise BackupError('Confirm the selected backup mode and automatic retention.')
+    return {'kind':kind,'target':target,'mode':mode,'frequency':frequency,'time':clock,'weekday':weekday,
             'timezone':tz,'keep':keep,'enabled':enabled,'remote_storage_id':remote_id}
 
 
@@ -104,7 +106,9 @@ class ScheduleManager:
         if self.path.exists():self.state=json.loads(self.path.read_text())
         if self.config_path.exists():self.config=json.loads(self.config_path.read_text())
         # Notification requests are attempted at most once; ambiguous interrupted sends are not repeated.
+        for item in self.state['schedules'].values():item.setdefault('mode','consistent')
         for run in self.state['runs']:
+            run.setdefault('mode','consistent')
             if run.get('notification')=='sending':run['notification']='interrupted'
         self.save()
         self.stop.clear()
@@ -241,13 +245,13 @@ class ScheduleManager:
                                'low_space':storage.free<max(1024**3,storage.total//10)}}
 
     def _new(self,item,due,trigger):
-        run={'id':uuid.uuid4().hex,'schedule_id':item['id'],'kind':item['kind'],'target':item['target'],
+        run={'id':uuid.uuid4().hex,'schedule_id':item['id'],'kind':item['kind'],'target':item['target'],'mode':item['mode'],
              'trigger':trigger,'due_at':stamp(due),'created_at':stamp(self.clock()),'status':'waiting',
              'backup_id':None,'notification':'none','error':None,'finished_at':None,'retention_deleted':0}
         self.state['runs'].append(run);return run
 
     def run_now(self,sid,confirmed):
-        if not confirmed:raise BackupError('Confirm downtime and schedule retention before running now.')
+        if not confirmed:raise BackupError('Confirm the selected backup mode and schedule retention before running now.')
         with self.lock:
             item=self.get(sid)
             if any(r['schedule_id']==sid and r['status'] in WAITING for r in self.state['runs']):
@@ -292,11 +296,11 @@ class ScheduleManager:
             metadata={'schedule_id':item['id'],'schedule_run_id':run['id'],'scheduled_for':run['due_at']}
             if item.get('remote_storage_id'):
                 metadata.update(self.remotes.metadata(item['remote_storage_id'],item['keep']))
-            if item['kind']=='project':job=projects.start_backup(self.backups,item['target'],True,schedule=metadata)
+            if item['kind']=='project':job=projects.start_backup(self.backups,item['target'],True,schedule=metadata,mode=run['mode'])
             else:
                 matches=[c for c in self.engine.containers() if item['target'] in [n.lstrip('/') for n in c.get('Names',[])]]
                 if len(matches)!=1:raise BackupError('Scheduled container no longer exists under this name.')
-                job=self.backups.start(matches[0]['Id'],'consistent',True,schedule=metadata)
+                job=self.backups.start(matches[0]['Id'],run['mode'],True,schedule=metadata)
             run['backup_id']=job['id'];run['status']='running'
         except (BackupError,DockerError,StorageFull) as exc:
             self.finish(run,'failed',str(exc))

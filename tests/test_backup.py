@@ -340,3 +340,21 @@ def test_missing_cbu_image_blocks_single_backup_before_shutdown(manager,monkeypa
     with pytest.raises(DockerError,match='recreate the CBU container'):
         b.start('test-source','consistent',True)
     assert e.source['State']['Running'] and not e.events
+
+
+def test_consistent_graceful_timeout_and_oom_recovery(manager,monkeypatch):
+    m,e=manager
+    monkeypatch.setenv('CBU_STOP_TIMEOUT','120')
+    e.source['Config']['StopTimeout']=180
+    original=e.stop_container
+    def oom(cid,timeout_seconds):
+        assert timeout_seconds==180
+        original(cid)
+        e.source['State'].update(ExitCode=137,OOMKilled=True)
+    monkeypatch.setattr(e,'stop_container',oom)
+    m.start('test-source','consistent',True);j=wait(m)
+    assert j['status']=='failed'
+    assert 'grace period: 180s' in j['error'] and 'exit code: 137' in j['error']
+    assert 'OOM killed: True' in j['error']
+    assert not j['recovery_needed'] and e.source['State']['Running']
+    assert ('commit',False) not in e.events

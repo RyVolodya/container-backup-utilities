@@ -28,6 +28,25 @@ class BackupError(Exception):
     pass
 
 
+def graceful_stop(engine, source, error_prefix):
+    """Use a finite grace period and reject forced or OOM termination."""
+    try:timeout=int(os.getenv('CBU_STOP_TIMEOUT','90'))
+    except ValueError:raise BackupError('CBU_STOP_TIMEOUT must be an integer from 10 to 3600 seconds.') from None
+    if not 10<=timeout<=3600:raise BackupError('CBU_STOP_TIMEOUT must be between 10 and 3600 seconds.')
+    configured=(source.get('Config') or {}).get('StopTimeout')
+    if type(configured) is int and configured>0:
+        if configured>3600:raise BackupError('Container StopTimeout exceeds the supported maximum of 3600 seconds.')
+        timeout=max(timeout,configured)
+    if timeout==90:engine.stop_container(source['Id'])
+    else:engine.stop_container(source['Id'],timeout_seconds=timeout)
+    stopped=engine.inspect_container(source['Id'])
+    state=stopped['State'];exit_code=state.get('ExitCode')
+    if state.get('Running') or state.get('Restarting') or exit_code==137 or state.get('OOMKilled'):
+        code=str(exit_code) if type(exit_code) is int else 'unknown'
+        raise BackupError(error_prefix+f' (exit code: {code}, running: {bool(state.get("Running"))}, OOM killed: {bool(state.get("OOMKilled"))}, grace period: {timeout}s). Use a graceful application shutdown and retry.')
+    return stopped
+
+
 def now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -455,10 +474,7 @@ class BackupManager:
                 self._update(job,10,'Stopping source container')
                 job['restart_needed']=True
                 self._write(job)
-                self.engine.stop_container(source['Id'])
-                stopped=self.engine.inspect_container(source['Id'])['State']
-                if stopped.get('Running') or stopped.get('ExitCode')==137:
-                    raise BackupError('Source did not shut down cleanly. Use a graceful application shutdown and retry.')
+                graceful_stop(self.engine,source,'Source did not shut down cleanly')
             self._update(job,15,'Creating container image snapshot')
             tag='cbu-snapshot:'+jid
             job['snapshot']=tag

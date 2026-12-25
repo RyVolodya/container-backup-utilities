@@ -192,3 +192,50 @@ def test_history_pending_notification_protected(tmp_path):
     m.state['runs'][0].update(status='completed',notification='pending')
     m.save()
     with pytest.raises(BackupError,match='notification'):m.delete_history(r['id'],True)
+
+
+@pytest.mark.parametrize('kind,target',[('container','test-source'),('project','demo')])
+@pytest.mark.parametrize('trigger',['scheduled','on_demand'])
+def test_live_schedule_mode_encrypted_and_no_stop(tmp_path,kind,target,trigger):
+    import tarfile,json
+    from cbu.archive_crypto import decrypted_archive
+    m,b,e,clock,_=setup(tmp_path,kind)
+    b.archive_password='fixture-archive-password'
+    sid=m.create(options(kind=kind,target=target,mode='live'))['id']
+    if trigger=='scheduled':
+        clock.now+=timedelta(hours=1)
+    else:
+        assert m.run_now(sid,True)['mode']=='live'
+    m.tick();j=wait(b);m.tick()
+    assert j['status']=='completed',j
+    assert j['mode']=='live' and j['encrypted']
+    run=m.listing()['runs'][0]
+    assert run['status']=='completed' and run['mode']=='live'
+    assert run['trigger']==trigger
+    assert not any(str(ev).startswith(('stop','start-source','start-db','start-web','resume-')) for ev in e.events)
+    assert m.listing()['items'][0]['mode']=='live'
+    with decrypted_archive(b.download(j['id'])[0],tmp_path,b.archive_password) as decrypted:
+        with tarfile.open(decrypted,'r:gz') as tar:
+            assert json.load(tar.extractfile('manifest.json'))['mode']=='live'
+
+
+def test_schedule_mode_migration_edit_and_restart(tmp_path):
+    m,b,e,clock,_=setup(tmp_path)
+    s=m.create(options(enabled=False))
+    assert s['mode']=='consistent'
+    old_run=m.run_now(s['id'],True)
+    m.get(s['id']).pop('mode')
+    m.state['runs'][0].pop('mode')
+    m.save()
+    restarted=ScheduleManager(e,b,m.restores,m.operations,m.import_guard,tmp_path,clock=clock)
+    restarted.initialize(False)
+    assert restarted.get(s['id'])['mode']=='consistent'
+    assert restarted.listing()['runs'][0]['mode']=='consistent'
+    restarted.tick();j=wait(b);restarted.tick()
+    assert j['mode']=='consistent'
+    assert restarted.update(s['id'],options(enabled=False,mode='live'))['mode']=='live'
+    e.events.clear()
+    j=run_now(restarted,b,s['id'])
+    assert j['mode']=='live' and 'stop' not in e.events
+    with pytest.raises(BackupError,match='valid backup mode'):
+        restarted.create(options(mode='invalid'))

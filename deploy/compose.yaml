@@ -7,6 +7,7 @@ services:
     ports:
       - "${CBU_BIND_IP:-127.0.0.1}:${CBU_PORT:-8090}:8090"
     environment:
+      CBU_STOP_TIMEOUT: "${CBU_STOP_TIMEOUT:-90}"
       CBU_ARCHIVE_PASSWORD: "${CBU_ARCHIVE_PASSWORD:-}"
       CBU_PROJECTS_HOST_DIR: "${CBU_PROJECTS_HOST_DIR:-/var/lib/container-backup-utilities/project-source}"
       CBU_RESTORED_PROJECTS_HOST_DIR: "${CBU_RESTORED_PROJECTS_HOST_DIR:-/var/lib/container-backup-utilities/restored-projects}"

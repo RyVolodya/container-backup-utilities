@@ -1,8 +1,8 @@
 """Project inventory, coordinated backup and verified project bundles.
 
 A project bundle is a gzip TAR containing complete single-container CBU members.
-Shared storage is captured once while the project is stopped; each portable
-member includes that immutable capture, and restore recreates a single shared resource.
+Shared storage is captured once per project backup (with sources stopped in
+consistent mode); each portable member includes that capture, and restore recreates a single shared resource.
 """
 import copy
 import gzip
@@ -17,7 +17,7 @@ import uuid
 from pathlib import Path
 from datetime import datetime, timezone
 from . import __version__
-from .backup import BackupError, ACTIVE, now, write_json, sha256, source_name, external_mount, overlap
+from .backup import BackupError, ACTIVE, now, write_json, sha256, source_name, external_mount, overlap, graceful_stop
 from .docker_api import DockerError,DockerNotFound
 from .restore_archive import RestoreError, stage_archive, read_json, validate_image, META_LIMIT, HEX
 from .storage import GuardedWriter, ensure_space, StorageFull
@@ -170,7 +170,11 @@ def check_overlapping_mounts(sources):
             ordinary[key]=m
 
 
-def backup_plan(manager,name):
+LIVE_WARNING = 'Live project backup is not application-consistent or an atomic snapshot across containers. Database files may not be recoverable. Docker may briefly pause running members during image commit.'
+
+
+def backup_plan(manager,name,mode='consistent'):
+    if mode not in ('consistent','live'):raise BackupError('Invalid backup mode.')
     if not PROJECT_NAME.fullmatch(name):raise BackupError('Invalid project name.')
     groups={p['name']:p for p in inventory(manager.engine)}
     if name not in groups:raise BackupError('Compose project not found.')
@@ -184,7 +188,7 @@ def backup_plan(manager,name):
             if project_name(source)!=name:raise BackupError('Project membership changed; refresh.')
             raw.append((source,me,dm,mounts,warn))
             warnings.extend(warn)
-            if conflicts:errors.append(source_name(source)+': external writable storage users: '+', '.join(conflicts))
+            if conflicts and mode=='consistent':errors.append(source_name(source)+': external writable storage users: '+', '.join(conflicts))
         except (BackupError,DockerError) as exc:
             errors.append(m['name']+': '+str(exc))
     sources=[item[0] for item in raw]
@@ -210,9 +214,12 @@ def backup_plan(manager,name):
     if not sources:errors.append('No supported project members.')
     if not errors and not any(dependencies(c) or pid_reference(c) is not None for c in sources):
         warnings.append('No explicit dependency metadata found. Stable name order will be used.')
-    if not errors and any(pid_reference(c) is not None for c in sources):
+    if mode=='consistent' and not errors and any(pid_reference(c) is not None for c in sources):
         warnings.append('Shared PID namespaces are preserved within the project. Running PID owners receive SIGCONT after their users stop, before graceful shutdown.')
-    warnings.append('All running project containers are stopped together for a consistent backup, then restarted in dependency order. External host writers are not detected.')
+    if mode=='consistent':
+        warnings.append('All running project containers are stopped together for a consistent backup, then restarted in dependency order. External host writers are not detected.')
+    else:
+        warnings.append(LIVE_WARNING)
     from .project_source import preview
     source_preview=preview(manager,sources,raw)
     if source_preview['warning']:warnings.append(source_preview['warning'])
@@ -222,18 +229,18 @@ def backup_plan(manager,name):
             'free_bytes':shutil.disk_usage(manager.root).free,'source_files':source_preview},raw,order
 
 
-def start_backup(manager,name,confirmed,schedule=None,archive_password=None):
+def start_backup(manager,name,confirmed,schedule=None,archive_password=None,mode='consistent'):
     password=manager.encryption_password(archive_password)
-    if not confirmed:raise BackupError('Confirm coordinated project shutdown before backup.')
+    if not confirmed or mode not in ('consistent','live'):raise BackupError('Explicit confirmation and a valid backup mode are required.')
     with manager.lock:
         if (manager.worker and manager.worker.is_alive()) or any(j['status'] in ACTIVE or j.get('restart_needed') or j.get('restart_ids') or j.get('helper') or j.get('snapshot') for j in manager._all()):
             raise BackupError('A backup or recovery is already in progress.')
-        plan,_,_=backup_plan(manager,name)
+        plan,_,_=backup_plan(manager,name,mode)
         if plan['errors']:raise BackupError('; '.join(plan['errors']))
         jid=uuid.uuid4().hex
         safe=re.sub(r'[^a-zA-Z0-9_.-]','_',name)[:64]
         job={'id':jid,'kind':'project','container_id':None,'container_name':name,'member_count':len(plan['members']),
-             'mode':'consistent','status':'queued','progress':0,'stage':'Queued','created_at':now(),
+             'mode':mode,'status':'queued','progress':0,'stage':'Queued','created_at':now(),
              'filename':f'{safe}-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{jid[:8]}.cbp',
              'warnings':plan['warnings'],'source_expected':bool(plan['source_files']['available']),'restart_ids':[],'restart_needed':False,'helper':None,'snapshot':None,'error':None}
         if schedule:job.update(schedule)
@@ -295,14 +302,14 @@ def verify_project_membership(manager,name,expected):
         raise BackupError('Project membership changed during backup. Stop external deployment automation and retry.')
 
 
-def verify_stopped_member(manager,source,mounts,expected,marker):
+def verify_member_state(manager,source,mounts,expected,marker,live=False):
     name=source_name(source)
     try:
         current,_,_,current_mounts,_,conflicts=manager.plan(source['Id'],expected)
     except (BackupError,DockerError) as exc:
         raise BackupError('Project member '+name+': '+str(exc)) from exc
     state=current.get('State') or {}
-    if state.get('Running') or state.get('Restarting') or stopped_marker(current)!=marker:
+    if bool(state.get('Running'))!=(live and bool(source['State'].get('Running'))) or state.get('Restarting') or stopped_marker(current)!=marker:
         raise BackupError('Project member restarted or changed runtime state during backup: '+name+'. Stop external restart automation and retry.')
     if current.get('Id')!=source['Id'] or project_name(current)!=project_name(source) or current.get('Image')!=source.get('Image') or source_name(current)!=name:
         raise BackupError('Project member identity changed during backup: '+name)
@@ -311,7 +318,7 @@ def verify_stopped_member(manager,source,mounts,expected,marker):
     changes=mount_changes(mounts,current_mounts)
     if changes:
         raise BackupError('Project mount configuration changed for '+name+': '+ '; '.join(changes))
-    if conflicts:
+    if conflicts and not live:
         raise BackupError('External writable storage users detected for '+name+': '+', '.join(sorted(set(conflicts)))+'. Stop these containers before retrying.')
 
 
@@ -320,32 +327,30 @@ def run_backup(manager,job,expected,password=None):
     jid=job['id'];work=manager.project_work/jid;part=manager.archives/(jid+'.part')
     try:
         manager._update(job,2,'Checking project')
-        plan,raw,order=backup_plan(manager,job['container_name'])
+        mode=job['mode'];live=mode=='live'
+        plan,raw,order=backup_plan(manager,job['container_name'],mode)
         if plan['errors']:raise BackupError('; '.join(plan['errors']))
+        job['warnings']=list(dict.fromkeys(job['warnings']+plan['warnings']))
         if job.get('source_expected') and not plan['source_files']['available']:
             raise BackupError('Compose source files became unavailable after preflight. Refresh the project before retrying.')
         if set(expected)!={r[0]['Id'] for r in raw}:raise BackupError('Project membership changed before backup.')
         work.mkdir(mode=0o700);(work/'members').mkdir(mode=0o700)
         sources=[item[0] for item in raw]
-        job['restart_ids']=[sources[i]['Id'] for i in order if sources[i]['State'].get('Running')]
+        job['restart_ids']=[sources[i]['Id'] for i in order if not live and sources[i]['State'].get('Running')]
         # Persist all originally running IDs before any stop. Recovery ignores IDs already running.
         manager._write(job)
         stopped_markers={}
         pid_owners=set(pid_targets(sources).values())
         for index in reversed(order):
             source=sources[index]
-            if source['State'].get('Running'):
+            if not live and source['State'].get('Running'):
                 manager._update(job,5,'Stopping '+source_name(source))
                 verify_external_pid_users(manager,[source])
                 if index in pid_owners:
                     # Namespace users are stopped first. A spool guard (for example)
                     # may have sent SIGSTOP to PID 1; resume it for graceful shutdown.
                     manager.engine.resume_container_process(source['Id'])
-                manager.engine.stop_container(source['Id'])
-                stopped=manager.engine.inspect_container(source['Id'])
-                state=stopped['State']
-                if state.get('Running') or state.get('ExitCode')==137:
-                    raise BackupError('Project member did not stop cleanly: '+source_name(source))
+                stopped=graceful_stop(manager.engine,source,'Project member did not stop cleanly: '+source_name(source))
                 stopped_markers[source['Id']]=stopped_marker(stopped)
             else:
                 stopped_markers[source['Id']]=stopped_marker(source)
@@ -356,8 +361,8 @@ def run_backup(manager,job,expected,password=None):
         for index in order:
             source,me,dm,mounts,warn=raw[index]
             progress=10+int(75*len(members)/len(raw));name=source_name(source)
-            manager._update(job,progress,'Verifying stopped member: '+name)
-            verify_stopped_member(manager,source,mounts,set(expected),stopped_markers[source['Id']])
+            manager._update(job,progress,('Verifying live member: ' if live else 'Verifying stopped member: ')+name)
+            verify_member_state(manager,source,mounts,set(expected),stopped_markers[source['Id']],live=live)
             manager._update(job,progress,'Capturing '+name)
             stage=work/'capture'/str(index).zfill(3);stage.mkdir(mode=0o700,parents=True)
             write_json(stage/'container.json',source)
@@ -377,7 +382,7 @@ def run_backup(manager,job,expected,password=None):
             member_id=uuid.uuid4().hex;tag='cbu-snapshot:'+member_id
             job['snapshot']=tag;manager._write(job)
             manager._update(job,progress,'Creating image snapshot: '+name)
-            image_id=manager.engine.commit_container(source['Id'],tag,pause=False)
+            image_id=manager.engine.commit_container(source['Id'],tag,pause=live and bool(source['State'].get('Running')))
             manager._update(job,progress,'Inspecting image snapshot: '+name)
             snapshot=manager.snapshot_metadata(tag,image_id)
             write_json(stage/'image-snapshot.json',snapshot)
@@ -409,8 +414,8 @@ def run_backup(manager,job,expected,password=None):
             files=sorted(p for p in stage.rglob('*') if p.is_file())
             checks={p.relative_to(stage).as_posix():{'size':p.stat().st_size,'sha256':sha256(p)} for p in files}
             manifest={'format':'CBU','format_version':2,'cbu_version':__version__,'created_at':job['created_at'],'backup_id':member_id,
-                      'mode':'consistent','container_id':source['Id'],'container_name':source_name(source),
-                      'image':{'tag':tag,'id':image_id,'config_digest':identity['config_digest'],'archive':'images/image.tar'},'mounts':entries,'warnings':warn,
+                      'mode':mode,'container_id':source['Id'],'container_name':source_name(source),
+                      'image':{'tag':tag,'id':image_id,'config_digest':identity['config_digest'],'archive':'images/image.tar'},'mounts':entries,'warnings':warn+([LIVE_WARNING] if live else []),
                       'files':checks,'source_docker':manager.engine.version(),'source_engine':source_engine}
             write_json(stage/'manifest.json',manifest)
             member_path=work/'members'/(str(index).zfill(3)+'.cbu')
@@ -425,18 +430,19 @@ def run_backup(manager,job,expected,password=None):
         manager._update(job,85,'Verifying captured project')
         verify_project_membership(manager,job['container_name'],expected)
         for source,_,_,mounts,_ in raw:
-            verify_stopped_member(manager,source,mounts,set(expected),stopped_markers[source['Id']])
+            verify_member_state(manager,source,mounts,set(expected),stopped_markers[source['Id']],live=live)
         from .project_source import capture
         manager._update(job,85,'Capturing Compose project files')
         source_files,source_warnings=capture(manager,job,sources,raw,work)
         if (job.get('source_expected') or plan['source_files']['available']) and not source_files:
             raise BackupError('Compose source preview was available, but capture failed. No incomplete project archive was published. '+('; '.join(source_warnings)))
         job['warnings'].extend(source_warnings)
-        manager._update(job,86,'Restarting original project')
-        manager._restart(job)
+        if not live:
+            manager._update(job,86,'Restarting original project')
+            manager._restart(job)
         shutil.rmtree(work/'capture')
         meta={'format':'CBU-PROJECT','format_version':1,'cbu_version':__version__,'project_name':job['container_name'],
-              'created_at':job['created_at'],'mode':'consistent','members':sorted(members,key=lambda m:m['index']),'warnings':job['warnings']}
+              'created_at':job['created_at'],'mode':mode,'members':sorted(members,key=lambda m:m['index']),'warnings':job['warnings']}
         if source_files:meta['format_version']=2;meta['source_files']=source_files
         write_json(work/'manifest.json',meta)
         manager._update(job,93,'Finalizing project archive')

@@ -90,6 +90,7 @@ class SourceExportRequest(BaseModel):
 
 
 class ProjectBackupRequest(BaseModel):
+    mode: Literal['consistent','live'] = 'consistent'
     name: str = Field(min_length=1,max_length=128)
     confirmed: bool = False
     archive_password: str = Field(default='',max_length=256)
@@ -110,6 +111,7 @@ class ProjectRestoreRequest(BaseModel):
 
 
 class ScheduleRequest(BaseModel):
+    mode: Literal['consistent','live'] = 'consistent'
     remote_storage_id: str | None = Field(default=None,max_length=32)
     kind: Literal['container','project']
     target: str = Field(min_length=1,max_length=128)
@@ -536,15 +538,15 @@ def create_app(engine=None, store=None, static_dir=None, backups=None, restores=
         return projects.inventory(engine)
 
     @app.get('/api/projects/preflight',dependencies=[Depends(require_user)])
-    def project_backup_plan(name:str):
-        return projects.backup_plan(backups,name)[0]
+    def project_backup_plan(name:str,mode:Literal['consistent','live']='consistent'):
+        return projects.backup_plan(backups,name,mode)[0]
 
     @app.post('/api/projects/backups',status_code=202,dependencies=[Depends(require_user),Depends(csrf)])
     def project_backup_create(payload:ProjectBackupRequest):
         with operations:
             if restores.active():raise BackupError('Wait for the restore operation to finish.')
             metadata=remotes.metadata(payload.remote_storage_id)
-            return projects.start_backup(backups,payload.name,payload.confirmed, archive_password=payload.archive_password, **({'schedule':metadata} if metadata else {}))
+            return projects.start_backup(backups,payload.name,payload.confirmed, archive_password=payload.archive_password, mode=payload.mode, **({'schedule':metadata} if metadata else {}))
 
     def source_bundle(iid):
         from .project_files import BUNDLE

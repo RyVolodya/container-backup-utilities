@@ -1,5 +1,80 @@
 # Changelog
 
+## v1.1.10
+
+- Select Consistent or Live backup for container and Compose project schedules, including Run now. Existing schedules remain consistent.
+- Add manual Live project backups without stopping or restarting sources; show mode in history and preserve it in both outer and member manifests.
+- Preserve project membership, identity and mount checks. Live capture is not database-consistent or atomic across containers.
+- Respect longer Docker stop timeouts and configurable CBU_STOP_TIMEOUT; report exit code, running state, OOM status and grace time on unclean shutdown. No automatic downgrade to Live.
+- Prepare writable private restore directories in Docker CI and add Live schedule regressions.
+
+## 1.1.9 — Standard Compose commands after restore
+
+- Generate a default compose.yaml with the restored project identity for standard Compose ps, stop, start, restart and down commands without file or project flags.
+- Preserve archived source trees and .env byte-for-byte in original-source/ when generating the active file; keep generated and original configuration private.
+- Support independent Compose management for standalone containers and runtime-only Project archives; preserve incremental shared-stack restores and allow an explicitly independent single-container restore.
+- Show the active Compose directory, original source directory and project name in GUI restore history.
+- Extend regression and Docker CI smoke tests to verify default discovery, stop/start and down/recreate with existing data.
+
+## 1.1.8 — Compose source files in single-container backups
+
+- Capture original Compose files, .env and other approved project source files in .cbu archives using the isolated reader.
+- Preview files before single-container backups and automatically export them during restore when enabled.
+- Generate an adapted Compose management file for eligible one-member stacks; preserve partial-stack and incremental restore behavior.
+- Validate source bundles and checksums, preserve legacy archives, and keep source contents out of the web API.
+
+## 1.1.7 — Archive password dialog
+
+- Prompt for the original archive password in a modal when selecting an upload or importing a local or remote backup.
+- Display incorrect password and archive validation errors inside the dialog; support retry and cancel, and show transfer progress.
+- Recheck passwords on Prepare restore for newly verified encrypted imports using a private salted verifier; retain compatibility with older imported archives.
+- Remove persistent archive password fields from Restore and Storage.
+
+## 1.1.6 — Compose management of restored projects
+
+- Preserve original Compose sources and write a separate private, target-adapted Compose management file when restoring a supported project with source files enabled.
+- Link restored containers to the actual project name, working directory and management file via Compose labels.
+- Reuse restored volumes and networks as external resources, preserve actual container/image names, bind paths, published ports and configured static addresses.
+- Display the management path and status in restore history; safely re-backup linked projects from the configured restored-project directory.
+- Document Compose management with no recreation or image pulling; warn when settings cannot be represented, and keep original source files unmodified.
+
+## 1.1.5 — Isolated project source reader and private backup staging
+
+- Use a verified short-lived CBU helper for Compose source previews and capture, including protected source directories on standard rootful Docker. Keep the web application capabilities unchanged. Mount only the configured read-only parent and private output; disallow overlapping CBU configuration/storage, symlinks and unsafe paths.
+- Create separate private `backup-project` and `backup-container` staging directories inside the existing /data volume. Clean temporary data and recover interrupted helpers, including legacy staging.
+- Keep previews metadata-only, preserve encrypted single-file archives and restore behavior. If a previously available source capture fails, restart original containers and fail the backup instead of silently ignoring source files.
+- Extend CI with a protected source directory and regression tests for helper isolation, successful encrypted source capture and cleanup.
+
+## 1.1.4 — CBU helper image validation and backup error diagnostics
+
+- Verify that the exact image of the running CBU container is available before source shutdown or restore. If its ID cannot be resolved, permit the original tag only when its identity matches, and verify the actual helper before starting it. Otherwise report how to rebuild/pull and recreate CBU without deleting its data.
+- Resolve snapshots by their unique tag when commit ID lookup fails; verify both the commit identity and inspection metadata against the saved image.
+- Preserve the failed backup stage in history and logs, including project member and operation. Include Docker HTTP 404 resource/operation in errors without disclosing daemon bodies, query arguments or container configuration.
+- Distinguish a local backup failure from a remote transfer failure; never report that a local archive was retained when none completed.
+- Add regression tests for missing and changed helper images, snapshot lookup, safe diagnostics and remote-copy behavior.
+
+## 1.1.3 — Single-file archives, explicit recovery passwords and Compose preflight
+
+- Add optional per-backup encryption password with the configured/generated default as fallback; schedules use the default. Encrypted local, uploaded and remote archives always require an explicitly entered recovery password, including on the same host.
+- Store new backups in a single .cbu/.cbp file under the displayed filename, including embedded bounded non-secret catalog metadata and encrypted payload checksum. Remote copies use the exact same file without a separate JSON marker; verify the full uploaded file and retain support for older repository markers.
+- Display project source root, Compose filenames, source tree, estimated byte size and missing/skipped-file warnings before backup. No source contents cross the API.
+- Restore original project files automatically when requested (enabled by default in the web interface), with a selectable new folder name and destination in Restore history. Preserve separate export and Docker runtime conflict handling.
+- Update CI smoke scenarios and security/compatibility regression tests.
+
+## 1.1.2 — Confidential API and protected archive transfers
+
+- Disable plaintext project source reads through the API, including for administrators; preserve source file listing, exact host export, optional write-only replacements and runtime restore.
+- Block plaintext legacy archive downloads and new remote copies; add an asynchronous Encrypt copy action with checksum verification, keeping the original archive and history unchanged.
+- Limit API response fields for remote storage profiles, Docker IPAM and restore planning; avoid returning raw Docker volume warnings and unexpected exception details.
+- Keep existing encryption, cross-server restore, schedules and SFTP/SMB/NFS/S3 support; add regression tests.
+
+## 1.1.0 — Encrypted archives and Compose source files
+
+- Encrypt newly created .cbu and .cbp backups with authenticated libsodium secretstream and Argon2id password derivation, including automatic schedules and remote copies. Preserve imports of legacy archives.
+- Generate a persistent independent archive-recovery password by default or use CBU_ARCHIVE_PASSWORD. Prompt for source password on cross-server file, local and remote imports; do not persist import passwords in jobs.
+- Capture accessible original Compose project source folders under an explicit read-only host mount; archive original YAML, .env, Dockerfiles and other regular files with validated paths and checksums. Preview, edit and export to a new protected source folder independently of Docker runtime restore.
+- Add encryption, cross-host and remote import, source tree, export and traversal tests; update Docker CI smoke fixtures.
+
 ## 1.0.4 — Dashboard card icons
 
 - Reuse the exact sidebar icons for Containers and Networks on the Dashboard cards. Use a matching layered Docker image icon for Images (no Images navigation tab).

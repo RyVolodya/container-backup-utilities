@@ -54,7 +54,7 @@ class SourceEngine(BEngine):
             self.events.append('start-'+id);self.members[id]['State'].update(Running=True,Status='running')
         else:super().start_container(id)
     def commit_container(self,id,tag,pause):
-        assert not any(c['State']['Running'] for c in self.members.values())
+        assert pause==self.members[id]['State']['Running']
         self.events.append('commit-'+id);self.snapshot=tag
         return IMAGE
     def save_image(self,tag,output):
@@ -505,3 +505,54 @@ def test_project_snapshot_tag_fallback_rejects_mismatched_metadata(project,monke
     assert j['failed_stage']=='Exporting image and layers: demo-db'
     assert all(c['State']['Running'] for c in e.members.values())
     assert not list(b.archives.iterdir())
+
+
+def test_live_project_preserves_stopped_members_and_shared_storage(project):
+    import io
+    b,e=project
+    e.members['web']['State'].update(Running=False,Status='exited')
+    e.other=True
+    assert backup_plan(b,'demo')[0]['errors']
+    plan,_,_=backup_plan(b,'demo','live')
+    assert not plan['errors']
+    assert any('not application-consistent' in w for w in plan['warnings'])
+    start_backup(b,'demo',True,mode='live');j=wait(b)
+    assert j['status']=='completed',j
+    assert j['mode']=='live' and not j['recovery_needed']
+    assert e.members['db']['State']['Running'] and not e.members['web']['State']['Running']
+    assert not any(str(ev).startswith(('stop-','start-db','start-web','resume-')) for ev in e.events)
+    assert e.events.count('create-helper')==1
+    path,_=b.download(j['id'])
+    with tarfile.open(path,'r:gz') as outer:
+        manifest=json.load(outer.extractfile('manifest.json'))
+        assert manifest['mode']=='live'
+        for member in manifest['members']:
+            with tarfile.open(fileobj=io.BytesIO(outer.extractfile(member['path']).read()),mode='r:gz') as inner:
+                meta=json.load(inner.extractfile('manifest.json'))
+                assert meta['mode']=='live'
+                assert any('not application-consistent' in w for w in meta['warnings'])
+
+
+def test_live_project_fails_on_runtime_change_without_restarting(project,monkeypatch):
+    b,e=project;save=e.save_image
+    def changed_save(tag,out):
+        save(tag,out)
+        e.members['db']['State'].update(StartedAt='changed')
+    monkeypatch.setattr(e,'save_image',changed_save)
+    start_backup(b,'demo',True,mode='live');j=wait(b)
+    assert j['status']=='failed' and 'runtime state' in j['error']
+    assert not j['recovery_needed']
+    assert not any(str(ev).startswith(('stop-','start-db','start-web','resume-')) for ev in e.events)
+
+
+def test_consistent_project_restarts_after_unclean_stop(project,monkeypatch):
+    b,e=project;stop=e.stop_container
+    def forced_stop(cid):
+        stop(cid)
+        e.members[cid]['State']['ExitCode']=137
+    monkeypatch.setattr(e,'stop_container',forced_stop)
+    start_backup(b,'demo',True);j=wait(b)
+    assert j['status']=='failed' and 'exit code: 137' in j['error']
+    assert not any(str(ev).startswith('commit-') for ev in e.events)
+    assert all(c['State']['Running'] for c in e.members.values())
+    assert not j['recovery_needed']
